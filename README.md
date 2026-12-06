@@ -64,16 +64,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launcher/create-desk
 
 ---
 
-## 📁 目录与隐私隔离说明
-
-为防止敏感信息误提交，以下文件均已列入 `.gitignore`，仅保存在你的本地电脑：
-- `.env` / `.env.*`：账号邮箱与代理配置（本控制台默认免密不写密码）
-- `sessions/`：`sessions.db`（微软账号 Cookie 与持久化浏览器指纹）
-- `logs/` / `diagnostics/`：运行日志、公网 IP 记录、按账号当日进度 `daily-status.json` 与排错截图
-- `config.json` / `guard-config.json`：本地运行时配置（仓库仅保留脱敏后的 `*.example.json` 模板）
-
----
-
 ## ⚠️ 免责声明与风控提示
 
 - 本项目为非官方开源学习与技术交流工具，与 Microsoft Corporation 无任何隶属、授权或背书关系。
