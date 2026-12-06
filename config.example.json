@@ -1,0 +1,150 @@
+{
+  "sessionPath": "sessions",
+  "browserChannel": "chromium",
+  "headless": true,
+  "clusters": 1,
+  "errorDiagnostics": true,
+  "ensureStreakProtection": true,
+  "autoClaimPunchcardRewards": false,
+  "contintueOnBotWarning": false,
+  "skipNonPointTasks": true,
+  "prewarmDesktopLogin": false,
+  "accountDelay": {
+    "min": "5min",
+    "max": "12min"
+  },
+  "workers": {
+    "doDailySet": true,
+    "doClaimBonusPoints": true,
+    "doMorePromotions": true,
+    "doPunchCards": true,
+    "doAppPromotions": true,
+    "doDesktopSearch": true,
+    "doMobileSearch": true,
+    "doBonusSearches": false,
+    "doDailyCheckIn": true,
+    "doReadToEarn": true,
+    "doActivateSearchPerk": true,
+    "doVisualSearch": false
+  },
+  "activities": {
+    "urlReward": true,
+    "searchOnBing": true
+  },
+  "searchOnBingLocalQueries": false,
+  "globalTimeout": "50sec",
+  "searchSettings": {
+    "scrollRandomResults": true,
+    "clickRandomResults": true,
+    "runOnZeroPoints": false,
+    "maxBonusSearches": 110,
+    "parallelSearching": false,
+    "clusterSearch": true,
+    "queryEngines": [
+      "china",
+      "local"
+    ],
+    "searchResultVisitTime": "12sec",
+    "searchDelay": {
+      "min": "25sec",
+      "max": "60sec"
+    },
+    "readDelay": {
+      "min": "25sec",
+      "max": "55sec"
+    },
+    "chinaApi": {
+      "appkey": ""
+    }
+  },
+  "experimental": {
+    "apiSearch": false,
+    "apiSearchOnBing": false,
+    "blockMedia": false,
+    "edgeBrowsing": false
+  },
+  "debugLogs": false,
+  "consoleLogFilter": {
+    "enabled": false,
+    "mode": "whitelist",
+    "levels": [
+      "error",
+      "warn"
+    ],
+    "keywords": [
+      "starting account",
+      "Fraud_UserWarning_BotScore_UX"
+    ],
+    "regexPatterns": []
+  },
+  "proxy": {
+    "queryEngine": false,
+    "ignoreCertificateErrors": false
+  },
+  "webhook": {
+    "discord": {
+      "enabled": false,
+      "url": ""
+    },
+    "telegram": {
+      "enabled": false,
+      "botToken": "",
+      "chatId": ""
+    },
+    "pushplus": {
+      "enabled": false,
+      "token": "",
+      "title": "Microsoft-Rewards-Script",
+      "template": "txt",
+      "channel": ""
+    },
+    "serverchan": {
+      "enabled": false,
+      "sendKey": "",
+      "title": "Microsoft-Rewards-Script"
+    },
+    "clawbot": {
+      "enabled": false,
+      "authFile": ""
+    },
+    "ntfy": {
+      "enabled": false,
+      "url": "",
+      "topic": "",
+      "token": "",
+      "title": "Microsoft-Rewards-Script",
+      "tags": [
+        "bot",
+        "notify"
+      ],
+      "priority": 3
+    },
+    "webhookLogFilter": {
+      "enabled": false,
+      "mode": "whitelist",
+      "levels": [
+        "error"
+      ],
+      "keywords": [
+        "starting account",
+        "select number",
+        "collected",
+        "Fraud_UserWarning_BotScore_UX"
+      ],
+      "regexPatterns": []
+    }
+  },
+  "humanize": {
+    "enabled": true,
+    "skipWhenCompletedToday": true,
+    "quietHours": [],
+    "searchTargetRatio": {
+      "min": 1,
+      "max": 1
+    },
+    "readToEarnArticles": {
+      "min": 10,
+      "max": 10
+    }
+  }
+}

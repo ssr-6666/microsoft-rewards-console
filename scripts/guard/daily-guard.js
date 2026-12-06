@@ -1,0 +1,1052 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile, spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+import { listAccounts } from '../api/envEditor.js'
+import { listStoredSessions } from '../api/sessionStore.js'
+import { getProjectRoot, loadConfigSafe } from '../api/lib.js'
+import { parseLogLine, createRunState, applyLogToRunState } from '../api/logParser.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+export const PROJECT_ROOT = getProjectRoot(__dirname)
+
+export const DEFAULT_GUARD_CONFIG = {
+    enabled: true,
+    expectedCountry: 'CN',
+    enforceCountryCheck: true,
+    allowBypassWhenIpCheckOffline: false,
+    skipIfCompletedToday: true,
+    requireSavedSessionWhenPasswordless: true,
+    bootDelayMinutes: 3,
+    notifyOnFinish: true,
+    notifyOnGuardBlock: true
+}
+
+export function todayKey() {
+    const now = new Date()
+    const y = now.getFullYear()
+    const m = String(now.getMonth() + 1).padStart(2, '0')
+    const d = String(now.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
+}
+
+export function loadGuardConfig(projectRoot = PROJECT_ROOT) {
+    const filePath = path.join(projectRoot, 'guard-config.json')
+    if (!fs.existsSync(filePath)) return { ...DEFAULT_GUARD_CONFIG }
+    try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+        return {
+            ...DEFAULT_GUARD_CONFIG,
+            ...(parsed && typeof parsed === 'object' ? parsed : {}),
+            expectedCountry: String(parsed?.expectedCountry || DEFAULT_GUARD_CONFIG.expectedCountry)
+                .trim()
+                .toUpperCase()
+        }
+    } catch {
+        return { ...DEFAULT_GUARD_CONFIG }
+    }
+}
+
+export function saveGuardConfig(patch, projectRoot = PROJECT_ROOT) {
+    const current = loadGuardConfig(projectRoot)
+    const next = { ...current, ...patch }
+    next.expectedCountry = String(next.expectedCountry || 'CN')
+        .trim()
+        .toUpperCase()
+    if (!/^[A-Z]{2}$/.test(next.expectedCountry)) {
+        throw new Error('期望出口国家码必须是两位大写字母，例如 CN 或 US。')
+    }
+    const delay = Number(next.bootDelayMinutes)
+    next.bootDelayMinutes = Number.isFinite(delay) ? Math.max(0, Math.min(60, Math.round(delay))) : 3
+    for (const key of [
+        'enabled',
+        'enforceCountryCheck',
+        'allowBypassWhenIpCheckOffline',
+        'skipIfCompletedToday',
+        'requireSavedSessionWhenPasswordless',
+        'notifyOnFinish',
+        'notifyOnGuardBlock'
+    ]) {
+        next[key] = Boolean(next[key])
+    }
+
+    const filePath = path.join(projectRoot, 'guard-config.json')
+    const tmp = `${filePath}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
+    fs.renameSync(tmp, filePath)
+    return next
+}
+
+// ---- 按账号粒度的当日防重跑状态（logs/daily-status.json + 兼容 logs/last-success.txt） ----
+
+function getDailyStatusPath(projectRoot = PROJECT_ROOT) {
+    return path.join(projectRoot, 'logs', 'daily-status.json')
+}
+
+function getLastSuccessPath(projectRoot = PROJECT_ROOT) {
+    return path.join(projectRoot, 'logs', 'last-success.txt')
+}
+
+export function readDailyStatus(projectRoot = PROJECT_ROOT) {
+    const today = todayKey()
+    const filePath = getDailyStatusPath(projectRoot)
+    if (fs.existsSync(filePath)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+            if (parsed?.date === today && parsed?.completed && typeof parsed.completed === 'object') {
+                return { date: today, completed: parsed.completed }
+            }
+        } catch {}
+    }
+    return { date: today, completed: {} }
+}
+
+function writeDailyStatus(projectRoot, data) {
+    const filePath = getDailyStatusPath(projectRoot)
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const tmp = `${filePath}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
+    fs.renameSync(tmp, filePath)
+}
+
+export function clearGlobalLastSuccessIfToday(projectRoot = PROJECT_ROOT) {
+    const filePath = getLastSuccessPath(projectRoot)
+    try {
+        if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8').trim() === todayKey()) {
+            fs.unlinkSync(filePath)
+        }
+    } catch {}
+}
+
+export function syncGlobalLastSuccess(projectRoot = PROJECT_ROOT, accounts = null) {
+    const list = accounts ?? getActiveAccounts(projectRoot)
+    const daily = readDailyStatus(projectRoot)
+    const allDone =
+        list.length > 0 &&
+        list.every(acc => Boolean(daily.completed[String(acc.email || '').trim().toLowerCase()]))
+
+    const stateFile = getLastSuccessPath(projectRoot)
+    if (allDone) {
+        fs.mkdirSync(path.dirname(stateFile), { recursive: true })
+        fs.writeFileSync(stateFile, todayKey(), 'utf8')
+    } else {
+        clearGlobalLastSuccessIfToday(projectRoot)
+    }
+    return allDone
+}
+
+export function markAccountCompletedToday(projectRoot = PROJECT_ROOT, email, meta = {}) {
+    const key = String(email || '').trim().toLowerCase()
+    if (!key) return null
+    const daily = readDailyStatus(projectRoot)
+    daily.completed[key] = {
+        email: String(email).trim(),
+        at: new Date().toISOString(),
+        collected: meta.collected ?? null,
+        balance: meta.balance ?? null
+    }
+    writeDailyStatus(projectRoot, daily)
+    return daily
+}
+
+export function getCompletionState(projectRoot = PROJECT_ROOT, accounts = null) {
+    const today = todayKey()
+    const list = accounts ?? getActiveAccounts(projectRoot)
+    const daily = readDailyStatus(projectRoot)
+    let lastSuccessDate = null
+    try {
+        const val = fs.readFileSync(getLastSuccessPath(projectRoot), 'utf8').trim()
+        if (val) lastSuccessDate = val
+    } catch {}
+
+    // 兼容旧单账号模式：若尚无 daily-status.json 但旧 last-success.txt === today 且只有 1 个号
+    const completedMap = { ...daily.completed }
+    if (Object.keys(completedMap).length === 0 && lastSuccessDate === today && list.length === 1) {
+        const onlyKey = list[0].email.trim().toLowerCase()
+        completedMap[onlyKey] = { email: list[0].email, at: null, collected: null, balance: null }
+    }
+
+    const completedEmails = list
+        .filter(a => Boolean(completedMap[a.email.trim().toLowerCase()]))
+        .map(a => a.email)
+    const completedCount = completedEmails.length
+    const totalAccounts = list.length
+    const completedToday =
+        totalAccounts > 0 ? completedCount >= totalAccounts : lastSuccessDate === today
+
+    return {
+        today,
+        lastSuccessDate,
+        totalAccounts,
+        completedCount,
+        completedEmails,
+        completedMap,
+        completedToday
+    }
+}
+
+export function markCompletedToday(projectRoot = PROJECT_ROOT) {
+    const accounts = getActiveAccounts(projectRoot)
+    for (const acc of accounts) {
+        markAccountCompletedToday(projectRoot, acc.email)
+    }
+    syncGlobalLastSuccess(projectRoot, accounts)
+}
+
+export function clearCompletedToday(projectRoot = PROJECT_ROOT, email = null) {
+    if (!email) {
+        const dPath = getDailyStatusPath(projectRoot)
+        const sPath = getLastSuccessPath(projectRoot)
+        if (fs.existsSync(dPath)) fs.unlinkSync(dPath)
+        if (fs.existsSync(sPath)) fs.unlinkSync(sPath)
+        return
+    }
+    const key = String(email).trim().toLowerCase()
+    const daily = readDailyStatus(projectRoot)
+    if (key in daily.completed) {
+        delete daily.completed[key]
+        writeDailyStatus(projectRoot, daily)
+    }
+    clearGlobalLastSuccessIfToday(projectRoot)
+}
+
+// ---- 账号解析、代理构造与精确子进程环境重映射 ----
+
+export function getActiveAccounts(projectRoot = PROJECT_ROOT) {
+    const envPath = path.join(projectRoot, '.env')
+    const list = listAccounts(envPath)
+    return list.filter(a => a.email && !/@(example|test)\.(com|org)$/i.test(a.email))
+}
+
+function readRawEnvMap(projectRoot = PROJECT_ROOT) {
+    const envPath = path.join(projectRoot, '.env')
+    const map = {}
+    if (!fs.existsSync(envPath)) return map
+    const raw = fs.readFileSync(envPath, 'utf8')
+    for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const eq = trimmed.indexOf('=')
+        if (eq === -1) continue
+        const key = trimmed.slice(0, eq).trim()
+        let val = trimmed.slice(eq + 1).trim()
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1)
+        }
+        map[key] = val
+    }
+    return map
+}
+
+export function buildRunEnvForSlots(projectRoot = PROJECT_ROOT, slotsToRun = []) {
+    const rawEnv = readRawEnvMap(projectRoot)
+    const envOverrides = {}
+
+    // 清空父进程和 .env 中所有已知 ACCOUNT_N_* 键，避免被 Load.ts 误读
+    for (const key of Object.keys(process.env)) {
+        if (/^ACCOUNT_\d+_/.test(key)) envOverrides[key] = ''
+    }
+    for (const key of Object.keys(rawEnv)) {
+        if (/^ACCOUNT_\d+_/.test(key)) envOverrides[key] = ''
+    }
+
+    const uniqueSlots = [...new Set(slotsToRun.map(Number).filter(n => Number.isInteger(n) && n >= 1))]
+    uniqueSlots.forEach((slot, idx) => {
+        const srcPrefix = `ACCOUNT_${slot}_`
+        const dstPrefix = `ACCOUNT_${idx + 1}_`
+        for (const [key, val] of Object.entries(rawEnv)) {
+            if (key.startsWith(srcPrefix)) {
+                envOverrides[`${dstPrefix}${key.slice(srcPrefix.length)}`] = val
+            }
+        }
+    })
+
+    return envOverrides
+}
+
+export function resolveAccountExpectedCountry(account, guardConfig) {
+    const geo = String(account?.geoLocale || '').trim().toUpperCase()
+    if (/^[A-Z]{2}$/.test(geo)) return geo
+    return String(guardConfig?.expectedCountry || 'CN').trim().toUpperCase()
+}
+
+export function buildProxyUrlFromAccount(account, rawEnv = null) {
+    if (!account?.proxyUrl) return null
+    const raw = String(account.proxyUrl).trim()
+    if (!raw) return null
+    const port = Number(account.proxyPort)
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+    const base = hasScheme ? raw : `http://${raw}`
+    try {
+        const u = new URL(base)
+        if (Number.isInteger(port) && port >= 1 && port <= 65535 && !u.port) {
+            u.port = String(port)
+        }
+        // 如配置了 HTTP 代理用户名/密码，探测出口 IP 时按需携带（绝不写入日志）
+        if (rawEnv && account.slot && (u.protocol === 'http:' || u.protocol === 'https:')) {
+            const user = rawEnv[`ACCOUNT_${account.slot}_PROXY_USERNAME`]
+            const pass = rawEnv[`ACCOUNT_${account.slot}_PROXY_PASSWORD`]
+            if (user && pass) {
+                u.username = user
+                u.password = pass
+            }
+        }
+        return u.toString().replace(/\/$/, '')
+    } catch {
+        return null
+    }
+}
+
+export function sanitizeProxyForDisplay(proxyUrl) {
+    if (!proxyUrl) return null
+    try {
+        const u = new URL(proxyUrl)
+        u.username = ''
+        u.password = ''
+        return u.toString().replace(/\/$/, '')
+    } catch {
+        return proxyUrl
+    }
+}
+
+function fetchViaCurl(url, proxyUrl, timeoutSec = 6) {
+    return new Promise((resolve, reject) => {
+        const args = ['-fsSL', '--max-time', String(timeoutSec), '-A', 'MRS-Guard/1.0']
+        if (proxyUrl) args.push('-x', proxyUrl)
+        args.push(url)
+        execFile('curl.exe', args, { timeout: (timeoutSec + 2) * 1000, windowsHide: true }, (err, stdout) => {
+            if (err) return reject(err)
+            resolve(stdout)
+        })
+    })
+}
+
+async function fetchJsonText(url, proxyUrl, timeoutMs = 6000) {
+    if (proxyUrl) {
+        return fetchViaCurl(url, proxyUrl, Math.ceil(timeoutMs / 1000))
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+        const resp = await fetch(url, {
+            signal: controller.signal,
+            headers: { Accept: 'application/json', 'User-Agent': 'MRS-Guard/1.0' }
+        })
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        return await resp.text()
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
+const IP_PROVIDERS = [
+    {
+        name: 'ip-api.com',
+        url: 'http://ip-api.com/json/?fields=status,countryCode,country,regionName,city,isp,query',
+        parse(raw) {
+            const d = JSON.parse(raw)
+            if (d?.status !== 'success' || !d?.countryCode) return null
+            return {
+                ip: d.query || '',
+                countryCode: String(d.countryCode).toUpperCase(),
+                countryName: d.country || '',
+                location: [d.country, d.regionName, d.city].filter(Boolean).join(' / '),
+                isp: d.isp || ''
+            }
+        }
+    },
+    {
+        name: 'api.country.is',
+        url: 'https://api.country.is/',
+        parse(raw) {
+            const d = JSON.parse(raw)
+            if (!d?.country) return null
+            return {
+                ip: d.ip || '',
+                countryCode: String(d.country).toUpperCase(),
+                countryName: d.country,
+                location: d.country,
+                isp: ''
+            }
+        }
+    },
+    {
+        name: 'ipinfo.io',
+        url: 'https://ipinfo.io/json',
+        parse(raw) {
+            const d = JSON.parse(raw)
+            if (!d?.country) return null
+            return {
+                ip: d.ip || '',
+                countryCode: String(d.country).toUpperCase(),
+                countryName: d.country,
+                location: [d.country, d.region, d.city].filter(Boolean).join(' / '),
+                isp: d.org || ''
+            }
+        }
+    },
+    {
+        name: 'myip.ipip.net',
+        url: 'https://myip.ipip.net/json',
+        parse(raw) {
+            const d = JSON.parse(raw)
+            const loc = Array.isArray(d?.data?.location) ? d.data.location.filter(Boolean) : []
+            if (d?.ret !== 'ok' || !loc.length) return null
+            const first = String(loc[0])
+            let countryCode = null
+            if (first === '中国') countryCode = 'CN'
+            else if (first === '美国') countryCode = 'US'
+            else if (first === '日本') countryCode = 'JP'
+            else if (first === '香港') countryCode = 'HK'
+            else if (first === '台湾') countryCode = 'TW'
+            else if (first === '新加坡') countryCode = 'SG'
+            else if (first === '英国') countryCode = 'GB'
+            if (!countryCode) return null
+            return {
+                ip: d.data.ip || '',
+                countryCode,
+                countryName: first,
+                location: loc.join(' / '),
+                isp: loc[4] || ''
+            }
+        }
+    }
+]
+
+export async function checkExitIp({ proxyUrl = null } = {}) {
+    const errors = []
+    for (const provider of IP_PROVIDERS) {
+        try {
+            const raw = await fetchJsonText(provider.url, proxyUrl, 6000)
+            const parsed = provider.parse(raw)
+            if (parsed && /^[A-Z]{2}$/.test(parsed.countryCode)) {
+                return {
+                    ok: true,
+                    via: provider.name,
+                    usedProxy: Boolean(proxyUrl),
+                    proxyDisplay: sanitizeProxyForDisplay(proxyUrl),
+                    ...parsed,
+                    checkedAt: new Date().toISOString()
+                }
+            }
+            errors.push(`${provider.name}: 返回数据缺少国家码`)
+        } catch (err) {
+            errors.push(`${provider.name}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+    }
+    return {
+        ok: false,
+        usedProxy: Boolean(proxyUrl),
+        proxyDisplay: sanitizeProxyForDisplay(proxyUrl),
+        ip: null,
+        countryCode: null,
+        countryName: null,
+        location: null,
+        isp: null,
+        errors,
+        checkedAt: new Date().toISOString()
+    }
+}
+
+export async function evaluateGuard({ projectRoot = PROJECT_ROOT, force = false, targetSlot = null } = {}) {
+    const guard = loadGuardConfig(projectRoot)
+    const allAccounts = getActiveAccounts(projectRoot)
+    const completion = getCompletionState(projectRoot, allAccounts)
+    const loadedConfig = loadConfigSafe(projectRoot)
+    const sessionPath =
+        typeof loadedConfig?.data?.sessionPath === 'string' ? loadedConfig.data.sessionPath : 'sessions'
+    const storedSessions = listStoredSessions(projectRoot, sessionPath)
+    const rawEnv = readRawEnvMap(projectRoot)
+
+    const checks = []
+    const passedAccounts = []
+    const skippedAccounts = []
+    const blockedAccounts = []
+
+    if (!force && !guard.enabled) {
+        const blockReason = '每日自动运行护栏当前处于关闭状态（可在控制台「开机护栏」开启）。'
+        checks.push({ name: '护栏开关', ok: false, detail: blockReason })
+        return {
+            allowed: false,
+            partial: false,
+            blockCode: 'GUARD_DISABLED',
+            blockReason,
+            guard,
+            completion,
+            accounts: allAccounts,
+            passedAccounts,
+            skippedAccounts,
+            blockedAccounts,
+            ipInfo: null,
+            checks
+        }
+    }
+    checks.push({ name: '护栏开关', ok: true, detail: '已启用' })
+
+    const targetAccounts =
+        targetSlot != null ? allAccounts.filter(a => Number(a.slot) === Number(targetSlot)) : allAccounts
+
+    if (!targetAccounts.length) {
+        const blockReason =
+            targetSlot != null
+                ? `未找到槽位 #${targetSlot} 对应的有效账号。`
+                : '尚未在 .env 中配置有效微软邮箱账号，请先打开中文控制台添加账号。'
+        checks.push({ name: '账号配置', ok: false, detail: blockReason })
+        return {
+            allowed: false,
+            partial: false,
+            blockCode: 'NO_ACCOUNTS',
+            blockReason,
+            guard,
+            completion,
+            accounts: allAccounts,
+            passedAccounts,
+            skippedAccounts,
+            blockedAccounts,
+            ipInfo: null,
+            checks
+        }
+    }
+    checks.push({
+        name: '账号配置',
+        ok: true,
+        detail:
+            targetSlot != null
+                ? `单号模式：#${targetAccounts[0].slot} ${targetAccounts[0].email}`
+                : `共 ${targetAccounts.length} 个账号待校验`
+    })
+
+    // 同一代理出口在单次护栏评估中缓存复用，避免重复请求 IP 接口
+    const ipCache = new Map()
+    let primaryIpInfo = null
+
+    for (const acc of targetAccounts) {
+        const emailKey = acc.email.trim().toLowerCase()
+        const expectedCountry = resolveAccountExpectedCountry(acc, guard)
+        const proxyUrl = buildProxyUrlFromAccount(acc, rawEnv)
+
+        // 1. 按账号检查当日是否已完成
+        if (!force && guard.skipIfCompletedToday && completion.completedMap[emailKey]) {
+            const detail = `今日（${completion.today}）已完成，自动跳过`
+            skippedAccounts.push({ slot: acc.slot, email: acc.email, reason: detail })
+            checks.push({ name: `账号 #${acc.slot} (${acc.email})`, ok: true, detail })
+            continue
+        }
+
+        // 2. 免密会话预检
+        if (guard.requireSavedSessionWhenPasswordless && !acc.secrets?.PASSWORD) {
+            const hasSession = storedSessions.sessions.some(
+                s => s.email.toLowerCase() === emailKey && s.hasStorageState && (s.cookieCount ?? 0) > 0
+            )
+            if (!hasSession) {
+                const reason = `免密账号 ${acc.email} 尚未建立本地登录会话，请在控制台点击「一键手动登录」。`
+                blockedAccounts.push({
+                    slot: acc.slot,
+                    email: acc.email,
+                    blockCode: 'SESSION_MISSING',
+                    blockReason: reason
+                })
+                checks.push({ name: `账号 #${acc.slot} (${acc.email})`, ok: false, detail: reason })
+                continue
+            }
+        }
+
+        // 3. 独立出口 IP 归属国校验
+        let accIpInfo = null
+        if (guard.enforceCountryCheck) {
+            const cacheKey = proxyUrl || '__DIRECT__'
+            if (!ipCache.has(cacheKey)) {
+                ipCache.set(cacheKey, await checkExitIp({ proxyUrl }))
+            }
+            accIpInfo = ipCache.get(cacheKey)
+            if (!primaryIpInfo) primaryIpInfo = accIpInfo
+
+            if (!accIpInfo.ok) {
+                if (!guard.allowBypassWhenIpCheckOffline) {
+                    const reason = `账号 ${acc.email} 无法探测出口 IP（${proxyUrl ? '独立代理可能未连通' : '网络未就绪或查询超时'}），已跳过以防跨区风险。`
+                    blockedAccounts.push({
+                        slot: acc.slot,
+                        email: acc.email,
+                        blockCode: 'IP_CHECK_FAILED',
+                        blockReason: reason,
+                        expectedCountry,
+                        ipInfo: accIpInfo
+                    })
+                    checks.push({ name: `账号 #${acc.slot} (${acc.email})`, ok: false, detail: reason })
+                    continue
+                }
+            } else if (accIpInfo.countryCode !== expectedCountry) {
+                const reason = `账号 ${acc.email} 出口 IP 地区为 ${accIpInfo.countryCode}（${accIpInfo.ip || '未知 IP'}），与期望地区 ${expectedCountry} 不一致，已拦截以防触发跨区风控！`
+                blockedAccounts.push({
+                    slot: acc.slot,
+                    email: acc.email,
+                    blockCode: 'COUNTRY_MISMATCH',
+                    blockReason: reason,
+                    expectedCountry,
+                    ipInfo: accIpInfo
+                })
+                checks.push({ name: `账号 #${acc.slot} (${acc.email})`, ok: false, detail: reason })
+                continue
+            }
+        }
+
+        passedAccounts.push({
+            slot: acc.slot,
+            email: acc.email,
+            expectedCountry,
+            proxyDisplay: sanitizeProxyForDisplay(proxyUrl),
+            ipInfo: accIpInfo
+        })
+        checks.push({
+            name: `账号 #${acc.slot} (${acc.email})`,
+            ok: true,
+            detail: accIpInfo?.ok
+                ? `通过：出口 ${accIpInfo.countryCode}（${accIpInfo.ip}${accIpInfo.usedProxy ? ' · 代理' : ' · 直连'}）`
+                : '校验通过'
+        })
+    }
+
+    const allowed = passedAccounts.length > 0
+    const partial = allowed && blockedAccounts.length > 0
+
+    let blockCode = null
+    let blockReason = null
+    if (!allowed) {
+        if (blockedAccounts.length > 0) {
+            blockCode = blockedAccounts[0].blockCode
+            blockReason = blockedAccounts.map(b => b.blockReason).join('；')
+        } else if (skippedAccounts.length > 0) {
+            blockCode = 'ALREADY_COMPLETED_TODAY'
+            blockReason =
+                targetSlot != null
+                    ? `账号 #${skippedAccounts[0].slot} (${skippedAccounts[0].email}) 今日已完成，自动跳过。`
+                    : `今日（${completion.today}）全部 ${skippedAccounts.length} 个账号均已完成，按当日防重跑规则跳过。`
+        }
+    }
+
+    return {
+        allowed,
+        partial,
+        blockCode,
+        blockReason,
+        guard,
+        completion,
+        accounts: allAccounts,
+        passedAccounts,
+        skippedAccounts,
+        blockedAccounts,
+        ipInfo: primaryIpInfo,
+        checks
+    }
+}
+
+export function sendWindowsNotification(title, message, level = 'Info') {
+    if (process.platform !== 'win32') return
+    const safeTitle = String(title).replace(/'/g, "''").slice(0, 120)
+    const safeMsg = String(message).replace(/'/g, "''").slice(0, 260)
+    const icon = level === 'Error' ? 'Error' : level === 'Warning' ? 'Warning' : 'Info'
+    const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::${icon}
+$n.BalloonTipTitle = '${safeTitle}'
+$n.BalloonTipText = '${safeMsg}'
+$n.Visible = $true
+$n.ShowBalloonTip(7000)
+Start-Sleep -Seconds 8
+$n.Dispose()
+`.trim()
+    try {
+        const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true
+        })
+        child.unref()
+    } catch {}
+}
+
+function isPidAlive(pid) {
+    const n = Number(pid)
+    if (!Number.isInteger(n) || n <= 0) return false
+    try {
+        process.kill(n, 0)
+        return true
+    } catch (err) {
+        return err?.code === 'EPERM'
+    }
+}
+
+export function getGuardLogPath(projectRoot = PROJECT_ROOT, dateKey = todayKey()) {
+    return path.join(projectRoot, 'logs', `guard-${dateKey}.log`)
+}
+
+export function getRunLockPath(projectRoot = PROJECT_ROOT) {
+    return path.join(projectRoot, 'logs', 'guard-run.lock')
+}
+
+export function readActiveRunLock(projectRoot = PROJECT_ROOT) {
+    const lockPath = getRunLockPath(projectRoot)
+    if (!fs.existsSync(lockPath)) return null
+    try {
+        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+        const pid = Number(raw?.pid)
+        const childPid = raw?.childPid != null ? Number(raw.childPid) : null
+        const pidAlive = isPidAlive(pid)
+        const childAlive = childPid != null && isPidAlive(childPid)
+        if (pidAlive || childAlive) {
+            return {
+                pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+                childPid: Number.isInteger(childPid) && childPid > 0 ? childPid : null,
+                pidAlive,
+                childAlive,
+                source: raw?.source === 'console' ? 'console' : 'guard',
+                startedAt: raw?.startedAt || null,
+                logFile: raw?.logFile || null
+            }
+        }
+    } catch {}
+    try {
+        fs.unlinkSync(lockPath)
+    } catch {}
+    return null
+}
+
+export function acquireRunLock({
+    projectRoot = PROJECT_ROOT,
+    source = 'guard',
+    pid = process.pid,
+    childPid = null,
+    logFile = null
+} = {}) {
+    const lockPath = getRunLockPath(projectRoot)
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true })
+
+    const payload = JSON.stringify(
+        {
+            pid,
+            childPid,
+            source,
+            startedAt: new Date().toISOString(),
+            logFile
+        },
+        null,
+        2
+    )
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const existing = readActiveRunLock(projectRoot)
+        if (existing) {
+            if (existing.pid === pid && existing.source === source) {
+                return { acquired: true, lock: existing }
+            }
+            return { acquired: false, existing }
+        }
+        try {
+            fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' })
+            return {
+                acquired: true,
+                lock: { pid, childPid, source, startedAt: new Date().toISOString(), logFile }
+            }
+        } catch (err) {
+            if (err?.code !== 'EEXIST') throw err
+        }
+    }
+
+    const existing = readActiveRunLock(projectRoot)
+    return existing ? { acquired: false, existing } : { acquired: false, existing: null }
+}
+
+export function updateRunLock(patch, { projectRoot = PROJECT_ROOT, expectedPid = process.pid } = {}) {
+    const lockPath = getRunLockPath(projectRoot)
+    if (!fs.existsSync(lockPath)) return false
+    try {
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+        if (expectedPid != null && Number(current?.pid) !== Number(expectedPid)) return false
+        const next = { ...current, ...patch }
+        const tmp = `${lockPath}.${process.pid}.tmp`
+        fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+        fs.renameSync(tmp, lockPath)
+        return true
+    } catch {
+        return false
+    }
+}
+
+export function releaseRunLock({ projectRoot = PROJECT_ROOT, expectedPid = process.pid, expectedSource = null } = {}) {
+    const lockPath = getRunLockPath(projectRoot)
+    if (!fs.existsSync(lockPath)) return false
+    try {
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+        if (expectedPid != null && Number(current?.pid) !== Number(expectedPid)) return false
+        if (expectedSource && current?.source !== expectedSource) return false
+        fs.unlinkSync(lockPath)
+        return true
+    } catch {
+        return false
+    }
+}
+
+export function stopProcessTree(pid) {
+    const n = Number(pid)
+    if (!Number.isInteger(n) || n <= 0 || !isPidAlive(n)) return Promise.resolve(false)
+    if (process.platform === 'win32') {
+        return new Promise(resolve => {
+            execFile('taskkill', ['/PID', String(n), '/T', '/F'], { timeout: 8000, windowsHide: true }, err => {
+                resolve(!err || !isPidAlive(n))
+            })
+        })
+    }
+    try {
+        process.kill(n, 'SIGTERM')
+        return Promise.resolve(true)
+    } catch {
+        return Promise.resolve(false)
+    }
+}
+
+export async function stopExternalGuard(projectRoot = PROJECT_ROOT) {
+    const active = readActiveRunLock(projectRoot)
+    if (!active || active.source !== 'guard') {
+        return { stopped: false, reason: '没有正在运行的开机定时任务。' }
+    }
+    if (active.childPid) await stopProcessTree(active.childPid)
+    if (active.pid) await stopProcessTree(active.pid)
+    try {
+        const lockPath = getRunLockPath(projectRoot)
+        if (fs.existsSync(lockPath) && !isPidAlive(active.pid) && !isPidAlive(active.childPid)) {
+            fs.unlinkSync(lockPath)
+        }
+    } catch {}
+    return { stopped: true, pid: active.pid, childPid: active.childPid }
+}
+
+function appendGuardLog(line) {
+    const logPath = getGuardLogPath(PROJECT_ROOT)
+    fs.mkdirSync(path.dirname(logPath), { recursive: true })
+    const stamp = new Date().toLocaleString('zh-CN', { hour12: false })
+    const text = `[${stamp}] ${line}`
+    console.log(text)
+    fs.appendFileSync(logPath, text + '\n', 'utf8')
+}
+
+async function runCli() {
+    const argv = process.argv.slice(2)
+    const dryRun = argv.includes('--dry-run')
+    const force = argv.includes('--force')
+    const slotIdx = argv.indexOf('--slot')
+    const targetSlot = slotIdx !== -1 && argv[slotIdx + 1] ? Number(argv[slotIdx + 1]) : null
+    const logPath = getGuardLogPath(PROJECT_ROOT)
+
+    if (!dryRun) {
+        const lockRes = acquireRunLock({
+            projectRoot: PROJECT_ROOT,
+            source: 'guard',
+            pid: process.pid,
+            logFile: logPath
+        })
+        if (!lockRes.acquired) {
+            const from = lockRes.existing?.source === 'console' ? '中文控制台' : '另一个开机护栏进程'
+            const holderPid = lockRes.existing?.childPid || lockRes.existing?.pid || '未知'
+            appendGuardLog(`[SKIP] 检测到已有任务正在运行（来源=${from}，PID=${holderPid}），已跳过本次重复启动。`)
+            process.exit(0)
+        }
+    }
+
+    let activeChild = null
+    const cleanup = () => {
+        if (!dryRun) {
+            releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'guard' })
+        }
+    }
+    process.on('exit', cleanup)
+    const handleSignal = sig => {
+        appendGuardLog(`[WARN] 收到中断信号 ${sig}，正在停止任务并释放互斥锁...`)
+        if (activeChild?.pid) {
+            void stopProcessTree(activeChild.pid).finally(() => {
+                cleanup()
+                process.exit(130)
+            })
+        } else {
+            cleanup()
+            process.exit(130)
+        }
+    }
+    process.on('SIGINT', () => handleSignal('SIGINT'))
+    process.on('SIGTERM', () => handleSignal('SIGTERM'))
+
+    appendGuardLog(`开始执行每日多账号护栏检查（dryRun=${dryRun}, force=${force}, slot=${targetSlot ?? 'ALL'}）`)
+    const result = await evaluateGuard({ projectRoot: PROJECT_ROOT, force, targetSlot })
+    for (const c of result.checks) {
+        appendGuardLog(`[CHECK] ${c.name}: ${c.ok ? '通过' : '拦截'} - ${c.detail}`)
+    }
+
+    if (dryRun) {
+        console.log(JSON.stringify(result, null, 2))
+        process.exit(result.allowed ? 0 : 2)
+    }
+
+    if (!result.allowed) {
+        appendGuardLog(`[BLOCKED] code=${result.blockCode} | ${result.blockReason}`)
+        if (
+            result.guard.notifyOnGuardBlock &&
+            result.blockCode !== 'ALREADY_COMPLETED_TODAY' &&
+            result.blockCode !== 'GUARD_DISABLED'
+        ) {
+            sendWindowsNotification('Microsoft Rewards 护栏已拦截', result.blockReason, 'Warning')
+        }
+        process.exit(result.blockCode === 'ALREADY_COMPLETED_TODAY' || result.blockCode === 'GUARD_DISABLED' ? 0 : 2)
+    }
+
+    if (result.partial) {
+        const skippedMsg = result.blockedAccounts.map(b => `${b.email}(${b.blockCode})`).join('、')
+        appendGuardLog(`[WARN] 部分账号未通过护栏已跳过：${skippedMsg}；将继续运行通过校验的 ${result.passedAccounts.length} 个账号。`)
+        if (result.guard.notifyOnGuardBlock) {
+            sendWindowsNotification(
+                'Microsoft Rewards 已跳过异常账号',
+                `已跳过：${skippedMsg}，其余 ${result.passedAccounts.length} 个账号继续运行。`,
+                'Warning'
+            )
+        }
+    }
+
+    const distEntry = path.join(PROJECT_ROOT, 'dist', 'index.js')
+    if (!fs.existsSync(distEntry)) {
+        const msg = '未找到 dist/index.js，请先执行 npm run build。'
+        appendGuardLog(`[ERROR] ${msg}`)
+        sendWindowsNotification('Microsoft Rewards 启动失败', msg, 'Error')
+        process.exit(1)
+    }
+
+    // 启动前清除全局 last-success.txt（避免本次补跑部分未完成账号时被 dist/index.js 误跳过）
+    clearGlobalLastSuccessIfToday(PROJECT_ROOT)
+
+    const slotsToRun = result.passedAccounts.map(a => a.slot)
+    appendGuardLog(
+        `护栏放行 ${slotsToRun.length} 个账号（${result.passedAccounts.map(a => `#${a.slot} ${a.email}`).join('、')}），启动主任务 dist/index.js ...`
+    )
+
+    const childEnv = {
+        ...process.env,
+        ...buildRunEnvForSlots(PROJECT_ROOT, slotsToRun),
+        FORCE_COLOR: '0',
+        NO_COLOR: '1'
+    }
+
+    const runState = createRunState()
+    let stdoutBuf = ''
+    let sawBotWarning = false
+    let sawLoginError = false
+
+    const exitCode = await new Promise(resolve => {
+        const child = spawn(process.execPath, [distEntry], {
+            cwd: PROJECT_ROOT,
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true
+        })
+        activeChild = child
+        if (child.pid) {
+            updateRunLock({ childPid: child.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
+        }
+
+        const handleChunk = (source, chunk) => {
+            const text = chunk.toString('utf8')
+            process.stdout.write(text)
+            fs.appendFileSync(logPath, text, 'utf8')
+            if (/Fraud_UserWarning|BotScore|ACCOUNT_LOCKED|locked/i.test(text)) sawBotWarning = true
+            if (/未配置密码|Login failed|LOGIN.*致命错误|无法返回登录方式/i.test(text)) sawLoginError = true
+
+            stdoutBuf += text
+            let idx
+            while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+                const line = stdoutBuf.slice(0, idx).replace(/\r$/, '')
+                stdoutBuf = stdoutBuf.slice(idx + 1)
+                if (!line.trim()) continue
+                const entry = parseLogLine(line, source)
+                applyLogToRunState(runState, entry)
+            }
+        }
+
+        child.stdout?.on('data', chunk => handleChunk('stdout', chunk))
+        child.stderr?.on('data', chunk => handleChunk('stderr', chunk))
+        child.once('error', err => {
+            appendGuardLog(`[ERROR] 子进程异常: ${err.message}`)
+            resolve(1)
+        })
+        child.once('exit', code => {
+            activeChild = null
+            resolve(code ?? 1)
+        })
+    })
+
+    // 按账号精确标记今日已完成状态
+    const succeededEmails = []
+    for (const acc of result.passedAccounts) {
+        const stat = runState.accounts[acc.email]
+        if (stat?.success === true) {
+            markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
+                balance: stat.finalPoints ?? stat.live?.balance ?? null
+            })
+            succeededEmails.push(acc.email)
+        }
+    }
+    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控，也记录完成
+    if (exitCode === 0 && !sawBotWarning && !sawLoginError && succeededEmails.length === 0) {
+        for (const acc of result.passedAccounts) {
+            const stat = runState.accounts[acc.email]
+            if (stat?.success !== false) {
+                markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                    collected: stat?.live?.gained ?? 0,
+                    balance: stat?.live?.balance ?? null
+                })
+                succeededEmails.push(acc.email)
+            }
+        }
+    }
+
+    const allDoneNow = syncGlobalLastSuccess(PROJECT_ROOT, result.accounts)
+    appendGuardLog(
+        `主任务结束，退出码=${exitCode} | 本次成功=${succeededEmails.length}/${result.passedAccounts.length} | 全部账号今日均完成=${allDoneNow}`
+    )
+
+    if (sawBotWarning) {
+        sendWindowsNotification(
+            'Microsoft Rewards 风控预警',
+            '日志中出现微软异常/Bot 提示，任务已中止，请暂缓自动运行并检查账号状态。',
+            'Error'
+        )
+    } else if (sawLoginError) {
+        sendWindowsNotification(
+            'Microsoft Rewards 需要重新登录',
+            '部分账号本地免密会话可能已过期，请打开中文控制台重新手动登录。',
+            'Warning'
+        )
+    } else if (exitCode === 0) {
+        if (result.guard.notifyOnFinish) {
+            const msg = result.partial
+                ? `本次 ${succeededEmails.length} 个正常账号已完成，另有 ${result.blockedAccounts.length} 个异常账号已跳过。`
+                : `本次 ${succeededEmails.length} 个账号任务已安全结束，可打开控制台查看明细。`
+            sendWindowsNotification('Microsoft Rewards 今日任务完成', msg, 'Info')
+        }
+    } else if (result.guard.notifyOnFinish) {
+        sendWindowsNotification(
+            'Microsoft Rewards 运行异常',
+            `任务退出码 ${exitCode}，请查看 logs/guard-${todayKey()}.log 或在控制台排查。`,
+            'Warning'
+        )
+    }
+
+    process.exit(exitCode)
+}
+
+const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isDirect) {
+    runCli().catch(err => {
+        appendGuardLog(`[FATAL] ${err instanceof Error ? err.stack || err.message : String(err)}`)
+        process.exit(1)
+    })
+}

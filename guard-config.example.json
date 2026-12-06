@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "expectedCountry": "CN",
+  "enforceCountryCheck": true,
+  "allowBypassWhenIpCheckOffline": false,
+  "skipIfCompletedToday": true,
+  "requireSavedSessionWhenPasswordless": true,
+  "bootDelayMinutes": 3,
+  "notifyOnFinish": true,
+  "notifyOnGuardBlock": true
+}
