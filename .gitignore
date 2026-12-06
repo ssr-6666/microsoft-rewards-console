@@ -27,6 +27,7 @@ node_modules/
 dist/
 runtime/
 *.exe
+scripts/launcher/app.ico
 
 # 编辑器与操作系统杂项
 .DS_Store

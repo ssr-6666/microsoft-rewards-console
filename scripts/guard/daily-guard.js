@@ -31,6 +31,43 @@ export function todayKey() {
     return `${y}-${m}-${d}`
 }
 
+export function ensureLocalConfigFiles(projectRoot = PROJECT_ROOT) {
+    const pairs = [
+        ['config.json', 'config.example.json'],
+        ['guard-config.json', 'guard-config.example.json']
+    ]
+    for (const [target, example] of pairs) {
+        const dst = path.join(projectRoot, target)
+        const src = path.join(projectRoot, example)
+        if (!fs.existsSync(dst) && fs.existsSync(src)) {
+            try {
+                fs.copyFileSync(src, dst)
+            } catch {}
+        }
+    }
+}
+
+export function pruneOldLogs(projectRoot = PROJECT_ROOT, retainDays = 14) {
+    const logsDir = path.join(projectRoot, 'logs')
+    if (!fs.existsSync(logsDir)) return 0
+    const cutoff = Date.now() - Math.max(1, retainDays) * 24 * 60 * 60 * 1000
+    let removed = 0
+    try {
+        for (const entry of fs.readdirSync(logsDir, { withFileTypes: true })) {
+            if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.log')) continue
+            const fullPath = path.join(logsDir, entry.name)
+            try {
+                const stat = fs.statSync(fullPath)
+                if (stat.mtimeMs < cutoff) {
+                    fs.unlinkSync(fullPath)
+                    removed++
+                }
+            } catch {}
+        }
+    } catch {}
+    return removed
+}
+
 export function loadGuardConfig(projectRoot = PROJECT_ROOT) {
     const filePath = path.join(projectRoot, 'guard-config.json')
     if (!fs.existsSync(filePath)) return { ...DEFAULT_GUARD_CONFIG }
@@ -833,12 +870,19 @@ function appendGuardLog(line) {
 }
 
 async function runCli() {
+    ensureLocalConfigFiles(PROJECT_ROOT)
+    const pruned = pruneOldLogs(PROJECT_ROOT, 14)
+
     const argv = process.argv.slice(2)
     const dryRun = argv.includes('--dry-run')
     const force = argv.includes('--force')
     const slotIdx = argv.indexOf('--slot')
     const targetSlot = slotIdx !== -1 && argv[slotIdx + 1] ? Number(argv[slotIdx + 1]) : null
     const logPath = getGuardLogPath(PROJECT_ROOT)
+
+    if (pruned > 0) {
+        appendGuardLog(`[CLEANUP] 已自动清理 ${pruned} 个超过 14 天的历史日志文件。`)
+    }
 
     if (!dryRun) {
         const lockRes = acquireRunLock({
