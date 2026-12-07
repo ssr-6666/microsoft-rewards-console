@@ -256,7 +256,7 @@ export function getActiveAccounts(projectRoot = PROJECT_ROOT) {
     return list.filter(a => a.email && !/@(example|test)\.(com|org)$/i.test(a.email))
 }
 
-function readRawEnvMap(projectRoot = PROJECT_ROOT) {
+export function readRawEnvMap(projectRoot = PROJECT_ROOT) {
     const envPath = path.join(projectRoot, '.env')
     const map = {}
     if (!fs.existsSync(envPath)) return map
@@ -308,6 +308,8 @@ export function resolveAccountExpectedCountry(account, guardConfig) {
     return String(guardConfig?.expectedCountry || 'CN').trim().toUpperCase()
 }
 
+const PROXY_AUTH_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks4a:'])
+
 export function buildProxyUrlFromAccount(account, rawEnv = null) {
     if (!account?.proxyUrl) return null
     const raw = String(account.proxyUrl).trim()
@@ -320,8 +322,8 @@ export function buildProxyUrlFromAccount(account, rawEnv = null) {
         if (Number.isInteger(port) && port >= 1 && port <= 65535 && !u.port) {
             u.port = String(port)
         }
-        // 如配置了 HTTP 代理用户名/密码，探测出口 IP 时按需携带（绝不写入日志）
-        if (rawEnv && account.slot && (u.protocol === 'http:' || u.protocol === 'https:')) {
+        // 如配置了代理用户名/密码，探测出口 IP 时按需携带（支持 HTTP/HTTPS/SOCKS，绝不写入日志）
+        if (rawEnv && account.slot && !u.username && PROXY_AUTH_PROTOCOLS.has(u.protocol)) {
             const user = rawEnv[`ACCOUNT_${account.slot}_PROXY_USERNAME`]
             const pass = rawEnv[`ACCOUNT_${account.slot}_PROXY_PASSWORD`]
             if (user && pass) {
@@ -347,13 +349,20 @@ export function sanitizeProxyForDisplay(proxyUrl) {
     }
 }
 
+function sanitizeErrorMessage(err, proxyUrl) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (!proxyUrl) return msg
+    const safe = sanitizeProxyForDisplay(proxyUrl) || '[REDACTED_PROXY]'
+    return msg.split(proxyUrl).join(safe)
+}
+
 function fetchViaCurl(url, proxyUrl, timeoutSec = 6) {
     return new Promise((resolve, reject) => {
         const args = ['-fsSL', '--max-time', String(timeoutSec), '-A', 'MRS-Guard/1.0']
         if (proxyUrl) args.push('-x', proxyUrl)
         args.push(url)
         execFile('curl.exe', args, { timeout: (timeoutSec + 2) * 1000, windowsHide: true }, (err, stdout) => {
-            if (err) return reject(err)
+            if (err) return reject(new Error(sanitizeErrorMessage(err, proxyUrl)))
             resolve(stdout)
         })
     })
@@ -377,19 +386,47 @@ async function fetchJsonText(url, proxyUrl, timeoutMs = 6000) {
     }
 }
 
+const IPIP_COUNTRY_MAP = {
+    中国: 'CN',
+    香港: 'HK',
+    台湾: 'TW',
+    澳门: 'MO',
+    美国: 'US',
+    日本: 'JP',
+    新加坡: 'SG',
+    英国: 'GB',
+    韩国: 'KR',
+    德国: 'DE',
+    法国: 'FR',
+    加拿大: 'CA',
+    澳大利亚: 'AU',
+    荷兰: 'NL',
+    印度: 'IN',
+    俄罗斯: 'RU',
+    巴西: 'BR',
+    马来西亚: 'MY',
+    泰国: 'TH',
+    越南: 'VN',
+    菲律宾: 'PH',
+    意大利: 'IT',
+    西班牙: 'ES',
+    瑞士: 'CH',
+    瑞典: 'SE'
+}
+
 const IP_PROVIDERS = [
     {
-        name: 'ip-api.com',
-        url: 'http://ip-api.com/json/?fields=status,countryCode,country,regionName,city,isp,query',
+        name: 'ipinfo.io',
+        url: 'https://ipinfo.io/json',
         parse(raw) {
             const d = JSON.parse(raw)
-            if (d?.status !== 'success' || !d?.countryCode) return null
+            if (!d?.country) return null
             return {
-                ip: d.query || '',
-                countryCode: String(d.countryCode).toUpperCase(),
-                countryName: d.country || '',
-                location: [d.country, d.regionName, d.city].filter(Boolean).join(' / '),
-                isp: d.isp || ''
+                ip: d.ip || '',
+                countryCode: String(d.country).toUpperCase(),
+                countryName: d.country,
+                location: [d.country, d.region, d.city].filter(Boolean).join(' / '),
+                isp: d.org || ''
             }
         }
     },
@@ -409,21 +446,6 @@ const IP_PROVIDERS = [
         }
     },
     {
-        name: 'ipinfo.io',
-        url: 'https://ipinfo.io/json',
-        parse(raw) {
-            const d = JSON.parse(raw)
-            if (!d?.country) return null
-            return {
-                ip: d.ip || '',
-                countryCode: String(d.country).toUpperCase(),
-                countryName: d.country,
-                location: [d.country, d.region, d.city].filter(Boolean).join(' / '),
-                isp: d.org || ''
-            }
-        }
-    },
-    {
         name: 'myip.ipip.net',
         url: 'https://myip.ipip.net/json',
         parse(raw) {
@@ -431,19 +453,17 @@ const IP_PROVIDERS = [
             const loc = Array.isArray(d?.data?.location) ? d.data.location.filter(Boolean) : []
             if (d?.ret !== 'ok' || !loc.length) return null
             const first = String(loc[0])
-            let countryCode = null
-            if (first === '中国') countryCode = 'CN'
-            else if (first === '美国') countryCode = 'US'
-            else if (first === '日本') countryCode = 'JP'
-            else if (first === '香港') countryCode = 'HK'
-            else if (first === '台湾') countryCode = 'TW'
-            else if (first === '新加坡') countryCode = 'SG'
-            else if (first === '英国') countryCode = 'GB'
+            const second = loc[1] ? String(loc[1]) : ''
+            let countryCode = IPIP_COUNTRY_MAP[first] || null
+            // 区分中国香港/台湾/澳门，避免误判为中国大陆 CN
+            if (first === '中国' && (second === '香港' || second === '台湾' || second === '澳门')) {
+                countryCode = IPIP_COUNTRY_MAP[second]
+            }
             if (!countryCode) return null
             return {
                 ip: d.data.ip || '',
                 countryCode,
-                countryName: first,
+                countryName: first === '中国' && countryCode !== 'CN' ? second : first,
                 location: loc.join(' / '),
                 isp: loc[4] || ''
             }
@@ -469,7 +489,7 @@ export async function checkExitIp({ proxyUrl = null } = {}) {
             }
             errors.push(`${provider.name}: 返回数据缺少国家码`)
         } catch (err) {
-            errors.push(`${provider.name}: ${err instanceof Error ? err.message : String(err)}`)
+            errors.push(`${provider.name}: ${sanitizeErrorMessage(err, proxyUrl)}`)
         }
     }
     return {

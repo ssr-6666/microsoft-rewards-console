@@ -15,6 +15,7 @@ import {
     todayKey,
     getGuardLogPath,
     getActiveAccounts,
+    readRawEnvMap,
     buildRunEnvForSlots,
     buildProxyUrlFromAccount,
     resolveAccountExpectedCountry,
@@ -61,6 +62,18 @@ ensureLocalConfigFiles()
 const cliArgs = parseArgs(process.argv.slice(2), { boolean: ['help'] })
 const HOST = '127.0.0.1'
 const PORT = Number(cliArgs.port) > 0 && Number(cliArgs.port) < 65536 ? Number(cliArgs.port) : 3010
+const ALLOWED_HOSTS = new Set([
+    `127.0.0.1:${PORT}`,
+    `localhost:${PORT}`,
+    `[::1]:${PORT}`,
+    ...(PORT === 80 ? ['127.0.0.1', 'localhost', '[::1]'] : [])
+])
+const ALLOWED_ORIGINS = new Set([
+    `http://127.0.0.1:${PORT}`,
+    `http://localhost:${PORT}`,
+    `http://[::1]:${PORT}`
+])
+const CONSOLE_HEADER_NAME = 'x-mr-console'
 
 let pkgVersion = '0.0.0'
 try {
@@ -539,9 +552,70 @@ function sendJson(res, status, obj) {
     const body = JSON.stringify(obj)
     res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
     })
     res.end(body)
+}
+
+function parseOriginSafe(value) {
+    if (!value) return null
+    try {
+        return new URL(String(value)).origin.toLowerCase()
+    } catch {
+        return null
+    }
+}
+
+function validateLocalRequest(req, method, pathname) {
+    // 1. 严格校验 Host 头，防御 DNS Rebinding 攻击
+    const hostHeader = String(req.headers.host || '').trim().toLowerCase()
+    if (!hostHeader || !ALLOWED_HOSTS.has(hostHeader)) {
+        return { ok: false, status: 403, error: '拒绝非本机回环的 Host 请求头' }
+    }
+
+    // 2. 若携带 Origin（含 sandbox iframe 的 Origin: null），必须精确命中本机同源
+    const originHeader = req.headers.origin ? String(req.headers.origin).trim().toLowerCase() : ''
+    if (originHeader && !ALLOWED_ORIGINS.has(originHeader)) {
+        return { ok: false, status: 403, error: '拒绝跨站 Origin 请求' }
+    }
+
+    // 3. 若浏览器附带 Sec-Fetch-Site，拒绝跨站访问任意 /api/* 接口
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase()
+    if (pathname.startsWith('/api/') && secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        return { ok: false, status: 403, error: '拒绝跨站浏览器请求' }
+    }
+
+    // 4. 所有非 GET/HEAD 请求：阻断跨站 no-cors / 表单简单 POST CSRF
+    if (method !== 'GET' && method !== 'HEAD') {
+        if (method === 'OPTIONS') {
+            return { ok: false, status: 403, error: '不支持跨域预检请求' }
+        }
+        if (secFetchSite && secFetchSite !== 'same-origin') {
+            return { ok: false, status: 403, error: '写接口仅允许控制台同源页面调用' }
+        }
+        if (!originHeader && req.headers.referer) {
+            const refOrigin = parseOriginSafe(req.headers.referer)
+            if (!refOrigin || !ALLOWED_ORIGINS.has(refOrigin)) {
+                return { ok: false, status: 403, error: '拒绝非同源 Referer 写请求' }
+            }
+        }
+        if (String(req.headers[CONSOLE_HEADER_NAME] || '').trim() !== '1') {
+            return { ok: false, status: 403, error: '缺少控制台同源校验头，已拦截可疑写请求' }
+        }
+        const contentType = String(req.headers['content-type'] || '').trim().toLowerCase()
+        const contentLength = Number(req.headers['content-length'] || 0)
+        const hasBody = contentLength > 0 || Boolean(req.headers['transfer-encoding'])
+        if (contentType && !contentType.startsWith('application/json')) {
+            return { ok: false, status: 415, error: '写接口仅接受 application/json 请求体' }
+        }
+        if (hasBody && !contentType) {
+            return { ok: false, status: 415, error: '缺少 application/json Content-Type 请求头' }
+        }
+    }
+
+    return { ok: true }
 }
 
 async function readJsonBody(req, limitBytes = 1_000_000) {
@@ -726,10 +800,21 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname.replace(/\/+$/, '') || '/'
     const method = req.method || 'GET'
 
+    const guardCheck = validateLocalRequest(req, method, pathname)
+    if (!guardCheck.ok) {
+        return sendJson(res, guardCheck.status, { error: guardCheck.error })
+    }
+
     try {
         if (method === 'GET' && pathname === '/') {
             const html = fs.readFileSync(HTML_PATH, 'utf8')
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+            res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Frame-Options': 'DENY',
+                'Referrer-Policy': 'no-referrer'
+            })
             return res.end(html)
         }
 
@@ -775,13 +860,14 @@ const server = http.createServer(async (req, res) => {
         if (method === 'GET' && pathname === '/api/ip-check') {
             const guard = loadGuardConfig(PROJECT_ROOT)
             const accounts = getActiveAccounts(PROJECT_ROOT)
+            const rawEnv = readRawEnvMap(PROJECT_ROOT)
             const slotParam = url.searchParams.get('slot')
             const targetSlot = slotParam != null && slotParam !== '' ? Number(slotParam) : null
 
             if (targetSlot != null) {
                 const acc = accounts.find(a => Number(a.slot) === targetSlot)
                 if (!acc) return sendJson(res, 404, { error: `未找到账号槽位 #${targetSlot}` })
-                const proxyUrl = buildProxyUrlFromAccount(acc)
+                const proxyUrl = buildProxyUrlFromAccount(acc, rawEnv)
                 const expectedCountry = resolveAccountExpectedCountry(acc, guard)
                 const ipInfo = await checkExitIp({ proxyUrl })
                 return sendJson(res, 200, {
@@ -798,7 +884,7 @@ const server = http.createServer(async (req, res) => {
             const cache = new Map()
             const perAccount = []
             for (const acc of accounts) {
-                const proxyUrl = buildProxyUrlFromAccount(acc)
+                const proxyUrl = buildProxyUrlFromAccount(acc, rawEnv)
                 const cacheKey = proxyUrl || '__DIRECT__'
                 if (!cache.has(cacheKey)) cache.set(cacheKey, await checkExitIp({ proxyUrl }))
                 const info = cache.get(cacheKey)

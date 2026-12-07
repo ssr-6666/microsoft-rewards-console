@@ -19,6 +19,7 @@ diagnostics/
 config.json
 config.json.bak
 guard-config.json
+clawbot-auth.json
 *.bak
 *.tmp
 
