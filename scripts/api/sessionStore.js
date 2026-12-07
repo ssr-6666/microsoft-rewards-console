@@ -2,13 +2,33 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
+function isInsideProjectRoot(rootResolved, targetPath) {
+    const resolved = path.resolve(targetPath)
+    const relative = path.relative(rootResolved, resolved)
+    return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
 function resolveSessionDb(projectRoot, sessionPath) {
+    const rootResolved = path.resolve(projectRoot)
+    const rel = String(sessionPath ?? '').trim()
+    if (!rel || rel.includes('\0') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || /^[\\/]/.test(rel)) {
+        throw Object.assign(new Error('无效的 sessionPath 路径（仅允许项目内相对路径）'), { code: 'BAD_REQUEST' })
+    }
+    if (rel.split(/[\\/]+/).some(segment => segment === '..')) {
+        throw Object.assign(new Error('无效的 sessionPath 路径（禁止使用 .. 越界目录）'), { code: 'BAD_REQUEST' })
+    }
+
     const candidates = [
-        path.resolve(process.cwd(), sessionPath, 'sessions.db'),
-        path.join(projectRoot, sessionPath, 'sessions.db'),
-        path.join(projectRoot, 'dist', sessionPath, 'sessions.db'),
-        path.join(projectRoot, 'src', sessionPath, 'sessions.db')
-    ]
+        path.join(rootResolved, rel, 'sessions.db'),
+        path.join(rootResolved, 'dist', rel, 'sessions.db'),
+        path.join(rootResolved, 'src', rel, 'sessions.db'),
+        path.resolve(process.cwd(), rel, 'sessions.db')
+    ].filter(candidate => isInsideProjectRoot(rootResolved, candidate))
+
+    if (!candidates.length) {
+        throw Object.assign(new Error('sessionPath 解析结果超出项目根目录范围'), { code: 'BAD_REQUEST' })
+    }
+
     const dbPath = candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[0]
     return { dbPath, exists: fs.existsSync(dbPath) }
 }

@@ -9,6 +9,7 @@ candidates = Array( _
     projectRoot & "\runtime\node.exe", _
     projectRoot & "\node.exe", _
     shell.ExpandEnvironmentStrings("%APPDATA%\fnm\aliases\default\node.exe"), _
+    shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\nodejs\node.exe"), _
     shell.ExpandEnvironmentStrings("%ProgramFiles%\nodejs\node.exe") _
 )
 
@@ -23,5 +24,9 @@ If nodeExe = "" Then
     nodeExe = "node.exe"
 End If
 
+If Not fso.FileExists(guardScript) Then
+    WScript.Quit 1
+End If
+
 shell.CurrentDirectory = projectRoot
-shell.Run nodeExe & " """ & guardScript & """", 0, False
+shell.Run nodeExe & " """ & guardScript & """", 0, True

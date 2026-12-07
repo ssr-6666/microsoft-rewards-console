@@ -126,7 +126,16 @@ internal static class Program
             req.Proxy = null; // 强制直连本机回环地址，绕过系统代理/梯子
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             {
-                return resp.StatusCode == HttpStatusCode.OK;
+                if (resp.StatusCode != HttpStatusCode.OK) return false;
+                using (Stream stream = resp.GetResponseStream())
+                {
+                    if (stream == null) return false;
+                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        string body = reader.ReadToEnd();
+                        return body.Contains("\"ok\":true") && body.Contains("\"state\":");
+                    }
+                }
             }
         }
         catch
@@ -144,7 +153,6 @@ internal static class Program
         out string errOutput
     )
     {
-        StringBuilder stderr = new StringBuilder();
         try
         {
             ProcessStartInfo psi = new ProcessStartInfo
@@ -154,9 +162,7 @@ internal static class Program
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                RedirectStandardError = true,
-                StandardErrorEncoding = Encoding.UTF8
+                WindowStyle = ProcessWindowStyle.Hidden
             };
 
             string nodeDir = Path.GetDirectoryName(nodeExe);
@@ -167,15 +173,7 @@ internal static class Program
             }
 
             Process proc = new Process { StartInfo = psi };
-            proc.ErrorDataReceived += (s, e) =>
-            {
-                if (!string.IsNullOrEmpty(e.Data) && stderr.Length < 2000)
-                {
-                    stderr.AppendLine(e.Data);
-                }
-            };
             proc.Start();
-            proc.BeginErrorReadLine();
 
             for (int i = 0; i < 32; i++)
             {
@@ -192,13 +190,13 @@ internal static class Program
                         errOutput = string.Empty;
                         return true;
                     }
-                    errOutput = stderr.ToString();
+                    errOutput = "控制台后台进程提前退出（退出码 " + proc.ExitCode + "），请运行 start-console.bat 排查。";
                     return false;
                 }
                 Thread.Sleep(250);
             }
 
-            errOutput = stderr.Length > 0 ? stderr.ToString() : "等待服务响应超时（8 秒）。";
+            errOutput = "等待服务响应超时（8 秒）。";
             return false;
         }
         catch (Exception ex)

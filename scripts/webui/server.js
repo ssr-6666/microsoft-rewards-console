@@ -1,6 +1,8 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
 import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -10,7 +12,7 @@ import { ACCOUNT_FIELDS, upsertAccount, deleteAccount, readEnvLines } from '../a
 import { validateConfig, deepMerge, readConfig, writeConfigAtomic } from '../api/configEditor.js'
 import { listStoredSessions, deleteStoredSessions } from '../api/sessionStore.js'
 import { resolveRunCommand } from '../api/runCommand.js'
-import { getProjectRoot, loadConfigSafe, parseArgs } from '../api/lib.js'
+import { getProjectRoot, loadConfigSafe, parseArgs, redactSecrets, stripRedactedSecrets } from '../api/lib.js'
 import {
     todayKey,
     getGuardLogPath,
@@ -61,7 +63,8 @@ ensureLocalConfigFiles()
 
 const cliArgs = parseArgs(process.argv.slice(2), { boolean: ['help'] })
 const HOST = '127.0.0.1'
-const PORT = Number(cliArgs.port) > 0 && Number(cliArgs.port) < 65536 ? Number(cliArgs.port) : 3010
+const parsedPort = Number(cliArgs.port)
+const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 3010
 const ALLOWED_HOSTS = new Set([
     `127.0.0.1:${PORT}`,
     `localhost:${PORT}`,
@@ -74,6 +77,40 @@ const ALLOWED_ORIGINS = new Set([
     `http://[::1]:${PORT}`
 ])
 const CONSOLE_HEADER_NAME = 'x-mr-console'
+const SESSION_COOKIE_NAME = 'mr_console_token'
+const SESSION_TOKEN = randomBytes(16).toString('hex')
+const MAX_SSE_CLIENTS = 16
+const GUARD_LOG_READ_CHUNK_BYTES = 512 * 1024
+const CSP_HEADER_VALUE = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'"
+].join('; ')
+
+for (const stream of [process.stdout, process.stderr]) {
+    stream?.on?.('error', err => {
+        if (err?.code === 'EPIPE') return
+    })
+}
+
+function createAsyncQueue() {
+    let chain = Promise.resolve()
+    return fn => {
+        const next = chain.then(() => fn(), () => fn())
+        chain = next.catch(() => {})
+        return next
+    }
+}
+
+const runEnvWrite = createAsyncQueue()
+const runConfigWrite = createAsyncQueue()
+let startingRun = false
 
 let pkgVersion = '0.0.0'
 try {
@@ -101,10 +138,11 @@ pm.on('exit', lastExit => {
         const allAccounts = getActiveAccounts(PROJECT_ROOT)
         const summarized = summarizeRunState(pm.runState)
         const byEmail = new Map((summarized.accounts || []).map(a => [String(a.email || '').toLowerCase(), a]))
+        const hasGlobalBotWarn = (pm.runState.errors || []).some(e => /Fraud_UserWarning_BotScore_UX/i.test(String(e?.message || '')))
         let marked = 0
         for (const acc of currentConsoleRunAccounts) {
             const stat = byEmail.get(acc.email.toLowerCase())
-            if (stat?.success === true) {
+            if (stat?.success === true && stat?.skipped !== true) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                     collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
                     balance: stat.finalPoints ?? stat.live?.balance ?? null
@@ -112,10 +150,15 @@ pm.on('exit', lastExit => {
                 marked++
             }
         }
-        if (lastExit?.code === 0 && marked === 0 && currentConsoleRunAccounts.length > 0) {
+        if (lastExit?.code === 0 && marked === 0 && currentConsoleRunAccounts.length > 0 && !hasGlobalBotWarn) {
             for (const acc of currentConsoleRunAccounts) {
                 const stat = byEmail.get(acc.email.toLowerCase())
-                if (stat?.success !== false) {
+                const hasBotWarn =
+                    stat?.skipped === true ||
+                    stat?.partial === true ||
+                    stat?.success === false ||
+                    /Fraud_UserWarning/i.test(String(stat?.error || ''))
+                if (!hasBotWarn) {
                     markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                         collected: stat?.live?.gained ?? 0,
                         balance: stat?.live?.balance ?? null
@@ -148,6 +191,7 @@ const guardTracker = {
     logPath: null,
     offset: 0,
     partial: '',
+    decoder: new StringDecoder('utf8'),
     seq: 0,
     logs: [],
     maxLogs: 600,
@@ -159,6 +203,7 @@ const guardTracker = {
         this.logPath = logPath
         this.offset = 0
         this.partial = ''
+        this.decoder = new StringDecoder('utf8')
         this.logs = []
         this.runState = createRunState()
     },
@@ -179,7 +224,7 @@ const guardTracker = {
         let pointChanged = false
 
         if (fs.existsSync(targetPath)) {
-            let size = 0
+            let size
             try {
                 size = fs.statSync(targetPath).size
             } catch {
@@ -192,13 +237,14 @@ const guardTracker = {
 
             if (size > this.offset) {
                 const delta = size - this.offset
-                const buf = Buffer.allocUnsafe(delta)
+                const readLen = Math.min(delta, GUARD_LOG_READ_CHUNK_BYTES)
+                const buf = Buffer.allocUnsafe(readLen)
                 let fd = null
                 try {
                     fd = fs.openSync(targetPath, 'r')
-                    const bytesRead = fs.readSync(fd, buf, 0, delta, this.offset)
+                    const bytesRead = fs.readSync(fd, buf, 0, readLen, this.offset)
                     this.offset += bytesRead
-                    const chunk = this.partial + buf.subarray(0, bytesRead).toString('utf8')
+                    const chunk = this.partial + this.decoder.write(buf.subarray(0, bytesRead))
                     const parts = chunk.split('\n')
                     this.partial = parts.pop() ?? ''
 
@@ -342,10 +388,14 @@ function broadcastSse(event, data, id = null) {
     frame += `event: ${event}\n`
     frame += `data: ${JSON.stringify(data)}\n\n`
     for (const res of sseClients) {
-        if (!res.writableEnded) {
-            try {
-                res.write(frame)
-            } catch {}
+        if (res.writableEnded || res.destroyed) {
+            sseClients.delete(res)
+            continue
+        }
+        try {
+            res.write(frame)
+        } catch {
+            sseClients.delete(res)
         }
     }
 }
@@ -455,11 +505,18 @@ function reorderAccountsInEnv(envPath, orderedSlots) {
     }
 
     const dir = path.dirname(envPath)
-    const tmp = path.join(dir, `.env.tmp-${process.pid}`)
+    const tmp = path.join(dir, `.env.tmp-${process.pid}-${randomUUID()}`)
     const bak = path.join(dir, '.env.bak')
     if (fs.existsSync(envPath)) fs.copyFileSync(envPath, bak)
-    fs.writeFileSync(tmp, out.join('\n').replace(/\n+$/, '') + '\n', 'utf8')
-    fs.renameSync(tmp, envPath)
+    try {
+        fs.writeFileSync(tmp, out.join('\n').replace(/\n+$/, '') + '\n', 'utf8')
+        fs.renameSync(tmp, envPath)
+    } catch (error) {
+        try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+        } catch {}
+        throw error
+    }
 
     return { changed: true, slotMap, accounts: getActiveAccounts(PROJECT_ROOT) }
 }
@@ -495,6 +552,17 @@ function enrichAccounts(accounts, sessionsData, completion, guardConfig) {
     })
 }
 
+const POWERSHELL_BIN = (() => {
+    const candidate = path.join(
+        process.env.SystemRoot || 'C:\\Windows',
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe'
+    )
+    return fs.existsSync(candidate) ? candidate : 'powershell.exe'
+})()
+
 function queryScheduledTask() {
     return new Promise(resolve => {
         if (process.platform !== 'win32') {
@@ -514,7 +582,7 @@ $obj = [PSCustomObject]@{
 }
 $obj | ConvertTo-Json -Compress
 `.trim()
-        execFile('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 6000, windowsHide: true }, (err, out) => {
+        execFile(POWERSHELL_BIN, ['-NoProfile', '-Command', ps], { timeout: 6000, windowsHide: true }, (err, out) => {
             if (err) {
                 return resolve({ supported: true, installed: false, error: err.message })
             }
@@ -535,7 +603,7 @@ function runPowerShellScript(scriptName, extraArgs = []) {
             return reject(new Error(`未找到脚本文件：${scriptPath}`))
         }
         execFile(
-            'powershell.exe',
+            POWERSHELL_BIN,
             ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...extraArgs],
             { timeout: 15000, windowsHide: true },
             (err, stdout, stderr) => {
@@ -549,6 +617,7 @@ function runPowerShellScript(scriptName, extraArgs = []) {
 }
 
 function sendJson(res, status, obj) {
+    if (res.writableEnded || res.destroyed) return
     const body = JSON.stringify(obj)
     res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -566,6 +635,29 @@ function parseOriginSafe(value) {
     } catch {
         return null
     }
+}
+
+function parseCookies(cookieHeader) {
+    const map = {}
+    if (!cookieHeader) return map
+    for (const part of String(cookieHeader).split(';')) {
+        const eq = part.indexOf('=')
+        if (eq <= 0) continue
+        const key = part.slice(0, eq).trim()
+        const val = part.slice(eq + 1).trim()
+        if (key) map[key] = val
+    }
+    return map
+}
+
+function isValidSessionCookie(req) {
+    const cookies = parseCookies(req.headers.cookie)
+    const token = cookies[SESSION_COOKIE_NAME]
+    if (!token || typeof token !== 'string') return false
+    const a = Buffer.from(token, 'utf8')
+    const b = Buffer.from(SESSION_TOKEN, 'utf8')
+    if (a.length !== b.length) return false
+    return timingSafeEqual(a, b)
 }
 
 function validateLocalRequest(req, method, pathname) {
@@ -587,7 +679,26 @@ function validateLocalRequest(req, method, pathname) {
         return { ok: false, status: 403, error: '拒绝跨站浏览器请求' }
     }
 
-    // 4. 所有非 GET/HEAD 请求：阻断跨站 no-cors / 表单简单 POST CSRF
+    // 4. 除 /api/health 外，所有 /api/* 请求强校验同源 HttpOnly 会话 Cookie，且非 SSE 强校验自定义头
+    if (pathname.startsWith('/api/')) {
+        const isHealth = pathname === '/api/health' && (method === 'GET' || method === 'HEAD')
+        if (!isHealth) {
+            if (!isValidSessionCookie(req)) {
+                return {
+                    ok: false,
+                    status: 403,
+                    code: 'SESSION_EXPIRED',
+                    error: '缺少或无效的本地会话令牌，请刷新控制台页面'
+                }
+            }
+            const isSse = pathname === '/api/events' && (method === 'GET' || method === 'HEAD')
+            if (!isSse && String(req.headers[CONSOLE_HEADER_NAME] || '').trim() !== '1') {
+                return { ok: false, status: 403, error: '缺少控制台同源校验头，已拦截可疑请求' }
+            }
+        }
+    }
+
+    // 5. 所有非 GET/HEAD 请求：阻断跨站 no-cors / 表单简单 POST CSRF
     if (method !== 'GET' && method !== 'HEAD') {
         if (method === 'OPTIONS') {
             return { ok: false, status: 403, error: '不支持跨域预检请求' }
@@ -606,7 +717,7 @@ function validateLocalRequest(req, method, pathname) {
         }
         const contentType = String(req.headers['content-type'] || '').trim().toLowerCase()
         const contentLength = Number(req.headers['content-length'] || 0)
-        const hasBody = contentLength > 0 || Boolean(req.headers['transfer-encoding'])
+        const hasBody = (Number.isFinite(contentLength) && contentLength > 0) || Boolean(req.headers['transfer-encoding'])
         if (contentType && !contentType.startsWith('application/json')) {
             return { ok: false, status: 415, error: '写接口仅接受 application/json 请求体' }
         }
@@ -621,26 +732,47 @@ function validateLocalRequest(req, method, pathname) {
 async function readJsonBody(req, limitBytes = 1_000_000) {
     return new Promise((resolve, reject) => {
         let size = 0
+        let settled = false
         const chunks = []
+        const fail = err => {
+            if (settled) return
+            settled = true
+            reject(err)
+        }
+        const ok = val => {
+            if (settled) return
+            settled = true
+            resolve(val)
+        }
         req.on('data', chunk => {
+            if (settled) return
             size += chunk.length
             if (size > limitBytes) {
-                reject(Object.assign(new Error('请求体过大'), { code: 'BAD_REQUEST' }))
+                fail(Object.assign(new Error('请求体过大'), { code: 'PAYLOAD_TOO_LARGE' }))
                 req.destroy()
                 return
             }
             chunks.push(chunk)
         })
         req.on('end', () => {
+            if (settled) return
             const raw = Buffer.concat(chunks).toString('utf8').trim()
-            if (!raw) return resolve({})
+            if (!raw) return ok({})
             try {
-                resolve(JSON.parse(raw))
+                const parsed = JSON.parse(raw)
+                if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    return fail(Object.assign(new Error('请求体必须是 JSON 对象'), { code: 'BAD_REQUEST' }))
+                }
+                ok(parsed)
             } catch {
-                reject(Object.assign(new Error('JSON 格式错误'), { code: 'BAD_REQUEST' }))
+                fail(Object.assign(new Error('JSON 格式错误'), { code: 'BAD_REQUEST' }))
             }
         })
-        req.on('error', reject)
+        req.on('aborted', () => fail(Object.assign(new Error('请求连接已中止'), { code: 'BAD_REQUEST' })))
+        req.on('close', () => {
+            if (!settled) fail(Object.assign(new Error('请求连接提前关闭'), { code: 'BAD_REQUEST' }))
+        })
+        req.on('error', err => fail(err))
     })
 }
 
@@ -649,6 +781,9 @@ function emitLoginEvent() {
 }
 
 function startManualLogin({ email, platform = 'both', fresh = false }) {
+    if (startingRun) {
+        throw Object.assign(new Error('任务正在启动校验中，请稍后再试。'), { code: 'CONFLICT' })
+    }
     const extLock = getExternalGuardLock()
     if (extLock) {
         throw Object.assign(
@@ -665,6 +800,19 @@ function startManualLogin({ email, platform = 'both', fresh = false }) {
         throw Object.assign(new Error('已有手动登录窗口正在打开，请先完成或关闭该窗口。'), { code: 'CONFLICT' })
     }
 
+    const lockRes = acquireRunLock({
+        projectRoot: PROJECT_ROOT,
+        source: 'console',
+        pid: process.pid,
+        logFile: null
+    })
+    if (!lockRes.acquired) {
+        const holderPid = lockRes.existing?.childPid || lockRes.existing?.pid || '未知'
+        throw Object.assign(new Error(`检测到后台已有任务正在运行（PID ${holderPid}），请稍后再执行手动登录。`), {
+            code: 'CONFLICT'
+        })
+    }
+
     const scriptPath = path.join(PROJECT_ROOT, 'scripts', 'main', 'manualLogin.js')
     const spawnArgs = [scriptPath, '--email', email, '--platform', platform]
     if (fresh) spawnArgs.push('--fresh')
@@ -676,12 +824,22 @@ function startManualLogin({ email, platform = 'both', fresh = false }) {
     env.FORCE_COLOR = '0'
     env.NO_COLOR = '1'
 
-    const child = spawn(process.execPath, spawnArgs, {
-        cwd: PROJECT_ROOT,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
-    })
+    let child
+    try {
+        child = spawn(process.execPath, spawnArgs, {
+            cwd: PROJECT_ROOT,
+            env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true
+        })
+    } catch (err) {
+        releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+        throw err
+    }
+
+    if (child.pid) {
+        updateRunLock({ childPid: child.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
+    }
 
     loginChild = child
     loginState = {
@@ -717,46 +875,113 @@ function startManualLogin({ email, platform = 'both', fresh = false }) {
     pump(child.stdout, 'info')
     pump(child.stderr, 'warn')
 
-    child.once('exit', code => {
-        const ok = code === 0
+    let finalized = false
+    const finishLogin = (ok, code, errMsg = null) => {
+        if (finalized) return
+        finalized = true
         loginState = {
             ...loginState,
             running: false,
             pid: null,
-            lastResult: { ok, code, finishedAt: new Date().toISOString() }
+            lastResult: {
+                ok,
+                code,
+                ...(errMsg ? { error: errMsg } : {}),
+                finishedAt: new Date().toISOString()
+            }
         }
         loginChild = null
+        releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
         pm.note(
             ok ? 'info' : 'error',
             ok
                 ? `[手动登录] ${email} 会话保存成功！以后运行将自动复用本地免密会话。`
-                : `[手动登录] ${email} 未完成登录（退出码 ${code}），可重新点击尝试。`
+                : `[手动登录] ${email} 未完成登录（${errMsg ? `启动异常: ${errMsg}` : `退出码 ${code}`}），可重新点击尝试。`
         )
         emitLoginEvent()
+    }
+
+    child.once('error', err => {
+        finishLogin(false, null, err instanceof Error ? err.message : String(err))
+    })
+    child.once('exit', code => {
+        finishLogin(code === 0, code)
     })
 
     return { ...loginState }
 }
 
 function handleSse(req, res) {
+    for (const client of sseClients) {
+        if (client.writableEnded || client.destroyed) sseClients.delete(client)
+    }
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+        return sendJson(res, 503, { error: '实时日志连接数已达上限，请关闭多余标签页。' })
+    }
+
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive'
+        Connection: 'keep-alive',
+        'X-Content-Type-Options': 'nosniff'
     })
     res.flushHeaders?.()
 
     sseClients.add(res)
     guardTracker.sync({ emit: false })
 
+    let cleaned = false
+    let timer = null
+    const onLog = entry => send('log', { ...entry, id: `pm:${entry.id}` }, `pm:${entry.id}`)
+    const onStatus = () => send('status', getEffectiveStatusPayload('pm-status'))
+
+    const cleanup = () => {
+        if (cleaned) return
+        cleaned = true
+        if (timer) clearInterval(timer)
+        sseClients.delete(res)
+        pm.off('log', onLog)
+        pm.off('status', onStatus)
+        if (!res.writableEnded && !res.destroyed) {
+            try {
+                res.end()
+            } catch {}
+        }
+    }
+
     const send = (event, data, id) => {
-        if (res.writableEnded) return
+        if (cleaned || res.writableEnded || res.destroyed) return
         let frame = ''
         if (id != null) frame += `id: ${id}\n`
         frame += `event: ${event}\n`
         frame += `data: ${JSON.stringify(data)}\n\n`
-        res.write(frame)
+        try {
+            res.write(frame)
+        } catch {
+            cleanup()
+        }
     }
+
+    pm.on('log', onLog)
+    pm.on('status', onStatus)
+
+    timer = setInterval(() => {
+        if (cleaned || res.writableEnded || res.destroyed) {
+            cleanup()
+            return
+        }
+        try {
+            res.write(': ping\n\n')
+        } catch {
+            cleanup()
+        }
+    }, 15000)
+    timer.unref?.()
+
+    req.on('close', cleanup)
+    req.on('error', cleanup)
+    res.on('close', cleanup)
+    res.on('error', cleanup)
 
     send('hello', getEffectiveStatusPayload('hello'))
 
@@ -767,26 +992,115 @@ function handleSse(req, res) {
     for (const entry of pm.getLogs({ limit: 150 }).logs) {
         send('log', { ...entry, id: `pm:${entry.id}` }, `pm:${entry.id}`)
     }
+}
 
-    const onLog = entry => send('log', { ...entry, id: `pm:${entry.id}` }, `pm:${entry.id}`)
-    const onStatus = () => send('status', getEffectiveStatusPayload('pm-status'))
-    pm.on('log', onLog)
-    pm.on('status', onStatus)
+const EMAIL_RE = /^[\w.+-]+@[\w-]+\.[\w.-]+$/
+const LANG_CODE_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks4:'])
 
-    const timer = setInterval(() => {
-        if (!res.writableEnded) res.write(': ping\n\n')
-    }, 15000)
-    timer.unref?.()
-
-    const cleanup = () => {
-        clearInterval(timer)
-        sseClients.delete(res)
-        pm.off('log', onLog)
-        pm.off('status', onStatus)
-        if (!res.writableEnded) res.end()
+function normalizeAccountProxyInput(body) {
+    const rawProxyUrl = String(body.proxyUrl || '').trim()
+    const rawProxyPort = body.proxyPort != null ? String(body.proxyPort).trim() : ''
+    if (!rawProxyUrl) {
+        return {
+            proxyUrl: '',
+            proxyPort: '0',
+            proxyHttp: false,
+            proxyUsername: '',
+            proxyPassword: ''
+        }
     }
-    req.on('close', cleanup)
-    req.on('error', cleanup)
+    if (/[\r\n\0]/.test(rawProxyUrl) || /[\r\n\0]/.test(rawProxyPort)) {
+        throw Object.assign(new Error('代理配置包含非法控制字符。'), { code: 'BAD_REQUEST' })
+    }
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawProxyUrl)
+    let parsedUrl
+    try {
+        parsedUrl = new URL(hasScheme ? rawProxyUrl : `http://${rawProxyUrl}`)
+    } catch {
+        throw Object.assign(new Error('代理地址格式无效，请检查协议、主机名与端口。'), { code: 'BAD_REQUEST' })
+    }
+
+    let protocol = parsedUrl.protocol.toLowerCase()
+    if (protocol === 'socks5h:') protocol = 'socks5:'
+    if (!ALLOWED_PROXY_PROTOCOLS.has(protocol)) {
+        throw Object.assign(new Error('代理协议仅支持 http、https、socks5 或 socks4。'), { code: 'BAD_REQUEST' })
+    }
+    if (!parsedUrl.hostname) {
+        throw Object.assign(new Error('代理地址缺少有效主机名。'), { code: 'BAD_REQUEST' })
+    }
+
+    let finalPort = null
+    if (rawProxyPort && rawProxyPort !== '0') {
+        if (!/^\d+$/.test(rawProxyPort)) {
+            throw Object.assign(new Error('代理端口必须是 1~65535 的整数。'), { code: 'BAD_REQUEST' })
+        }
+        const n = Number(rawProxyPort)
+        if (!Number.isInteger(n) || n < 1 || n > 65535) {
+            throw Object.assign(new Error('代理端口范围必须在 1~65535 之间。'), { code: 'BAD_REQUEST' })
+        }
+        finalPort = String(n)
+    } else if (parsedUrl.port) {
+        const n = Number(parsedUrl.port)
+        if (!Number.isInteger(n) || n < 1 || n > 65535) {
+            throw Object.assign(new Error('代理地址中的内联端口无效（范围 1~65535）。'), { code: 'BAD_REQUEST' })
+        }
+        finalPort = String(n)
+    }
+
+    if (!finalPort) {
+        throw Object.assign(new Error('启用独立代理时必须填写有效的代理端口（1~65535）。'), { code: 'BAD_REQUEST' })
+    }
+
+    const res = {
+        proxyUrl: `${protocol}//${parsedUrl.hostname}`,
+        proxyPort: finalPort,
+        proxyHttp: Boolean(body.proxyHttp)
+    }
+
+    if (body.proxyUsername !== undefined) {
+        res.proxyUsername = String(body.proxyUsername ?? '').trim()
+    } else if (parsedUrl.username) {
+        try {
+            res.proxyUsername = decodeURIComponent(parsedUrl.username)
+        } catch {
+            res.proxyUsername = parsedUrl.username
+        }
+    }
+
+    if (body.proxyPassword !== undefined) {
+        res.proxyPassword = String(body.proxyPassword ?? '')
+    } else if (parsedUrl.password) {
+        try {
+            res.proxyPassword = decodeURIComponent(parsedUrl.password)
+        } catch {
+            res.proxyPassword = parsedUrl.password
+        }
+    }
+
+    const hasExplicitCreds =
+        Boolean(res.proxyUsername && res.proxyUsername.length > 0) ||
+        Boolean(res.proxyPassword && res.proxyPassword.length > 0)
+
+    if (protocol === 'socks4:' || protocol === 'socks5:') {
+        if (hasExplicitCreds) {
+            throw Object.assign(
+                new Error('Chromium/Patchright 内核暂不支持带账号密码的 SOCKS 代理，请改用 HTTP 代理或本地免密转发端口。'),
+                { code: 'BAD_REQUEST' }
+            )
+        }
+        // 从带账密 HTTP 代理切换为免密 SOCKS 代理时，自动清空残留凭据以防主引擎校验报错
+        res.proxyUsername = ''
+        res.proxyPassword = ''
+    } else if (res.proxyUsername !== undefined || res.proxyPassword !== undefined) {
+        const uSet = Boolean(res.proxyUsername && res.proxyUsername.length > 0)
+        const pSet = Boolean(res.proxyPassword && res.proxyPassword.length > 0)
+        if (uSet !== pSet) {
+            throw Object.assign(new Error('代理用户名与密码必须同时填写或同时留空。'), { code: 'BAD_REQUEST' })
+        }
+    }
+
+    return res
 }
 
 const server = http.createServer(async (req, res) => {
@@ -802,7 +1116,10 @@ const server = http.createServer(async (req, res) => {
 
     const guardCheck = validateLocalRequest(req, method, pathname)
     if (!guardCheck.ok) {
-        return sendJson(res, guardCheck.status, { error: guardCheck.error })
+        return sendJson(res, guardCheck.status, {
+            error: guardCheck.error,
+            ...(guardCheck.code ? { code: guardCheck.code } : {})
+        })
     }
 
     try {
@@ -813,7 +1130,9 @@ const server = http.createServer(async (req, res) => {
                 'Cache-Control': 'no-store',
                 'X-Content-Type-Options': 'nosniff',
                 'X-Frame-Options': 'DENY',
-                'Referrer-Policy': 'no-referrer'
+                'Referrer-Policy': 'no-referrer',
+                'Content-Security-Policy': CSP_HEADER_VALUE,
+                'Set-Cookie': `${SESSION_COOKIE_NAME}=${SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/`
             })
             return res.end(html)
         }
@@ -853,7 +1172,7 @@ const server = http.createServer(async (req, res) => {
                 guard,
                 completion,
                 task,
-                config: cfgLoaded?.data ?? null
+                config: cfgLoaded?.data ? redactSecrets(cfgLoaded.data) : null
             })
         }
 
@@ -918,11 +1237,11 @@ const server = http.createServer(async (req, res) => {
 
         if (method === 'POST' && pathname === '/api/accounts/reorder') {
             const extLock = getExternalGuardLock()
-            if (pm.getStatus().state !== 'idle' || loginState.running || extLock) {
+            if (pm.getStatus().state !== 'idle' || loginState.running || startingRun || extLock) {
                 return sendJson(res, 409, { error: '当前有任务或手动登录正在运行，请先停止后再调整槽位顺序。' })
             }
             const body = await readJsonBody(req)
-            const result = reorderAccountsInEnv(ENV_PATH, body.orderedSlots)
+            const result = await runEnvWrite(() => reorderAccountsInEnv(ENV_PATH, body.orderedSlots))
             if (result.changed) {
                 pm.note(
                     'info',
@@ -935,39 +1254,53 @@ const server = http.createServer(async (req, res) => {
         if (method === 'POST' && pathname === '/api/accounts') {
             const body = await readJsonBody(req)
             const email = String(body.email || '').trim()
-            if (!/^[\w.+-]+@[\w-]+\.[\w.-]+$/.test(email)) {
+            if (!EMAIL_RE.test(email)) {
                 return sendJson(res, 400, { error: '请输入有效的微软邮箱地址。' })
             }
-            if (!fs.existsSync(ENV_PATH)) {
-                const example = path.join(PROJECT_ROOT, 'env.example')
-                if (fs.existsSync(example)) fs.copyFileSync(example, ENV_PATH)
-                else fs.writeFileSync(ENV_PATH, '# Microsoft Rewards Accounts\n', 'utf8')
+
+            const rawGeo = String(body.geoLocale || 'CN').trim()
+            const geoLocale = rawGeo.toUpperCase() === 'AUTO' ? 'auto' : rawGeo.toUpperCase()
+            if (geoLocale !== 'auto' && !/^[A-Z]{2}$/.test(geoLocale)) {
+                return sendJson(res, 400, { error: '账号地区代码必须是两位字母（如 CN、US）或 auto。' })
             }
+
+            const langCode = String(body.langCode || 'zh-CN').trim()
+            if (!LANG_CODE_RE.test(langCode)) {
+                return sendJson(res, 400, { error: '账号语言代码格式无效（例如 zh-CN、en-US）。' })
+            }
+
+            const proxyFields = normalizeAccountProxyInput(body)
 
             const requestedSlot =
                 body.slot != null && body.slot !== '' && Number.isInteger(Number(body.slot)) && Number(body.slot) >= 1
                     ? Number(body.slot)
                     : null
 
-            const existingAccounts = getActiveAccounts(PROJECT_ROOT)
-            const dup = existingAccounts.find(
-                a => a.email.toLowerCase() === email.toLowerCase() && (requestedSlot == null || a.slot !== requestedSlot)
-            )
-            if (dup) {
-                return sendJson(res, 409, { error: `邮箱 ${email} 已存在于槽位 #${dup.slot}，请勿重复添加。` })
-            }
+            const saved = await runEnvWrite(() => {
+                if (!fs.existsSync(ENV_PATH)) {
+                    const example = path.join(PROJECT_ROOT, 'env.example')
+                    if (fs.existsSync(example)) fs.copyFileSync(example, ENV_PATH)
+                    else fs.writeFileSync(ENV_PATH, '# Microsoft Rewards Accounts\n', 'utf8')
+                }
 
-            const saved = upsertAccount(ENV_PATH, requestedSlot, {
-                email,
-                geoLocale: String(body.geoLocale || 'CN').trim().toUpperCase() === 'AUTO'
-                    ? 'auto'
-                    : String(body.geoLocale || 'CN').trim().toUpperCase(),
-                langCode: String(body.langCode || 'zh-CN').trim(),
-                proxyUrl: String(body.proxyUrl || '').trim(),
-                proxyPort: String(body.proxyUrl || '').trim() ? String(body.proxyPort || '0').trim() : '0',
-                proxyHttp: Boolean(body.proxyUrl && body.proxyHttp),
-                saveFingerprintMobile: body.saveFingerprintMobile !== false,
-                saveFingerprintDesktop: body.saveFingerprintDesktop !== false
+                const existingAccounts = getActiveAccounts(PROJECT_ROOT)
+                const dup = existingAccounts.find(
+                    a => a.email.toLowerCase() === email.toLowerCase() && (requestedSlot == null || a.slot !== requestedSlot)
+                )
+                if (dup) {
+                    throw Object.assign(new Error(`邮箱 ${email} 已存在于槽位 #${dup.slot}，请勿重复添加。`), {
+                        code: 'CONFLICT'
+                    })
+                }
+
+                return upsertAccount(ENV_PATH, requestedSlot, {
+                    email,
+                    geoLocale,
+                    langCode,
+                    ...proxyFields,
+                    saveFingerprintMobile: body.saveFingerprintMobile !== false,
+                    saveFingerprintDesktop: body.saveFingerprintDesktop !== false
+                })
             })
             syncGlobalLastSuccess(PROJECT_ROOT)
             pm.note('info', `已${requestedSlot ? '更新' : '新增'}免密账号 #${saved.slot}: ${email}`)
@@ -978,16 +1311,19 @@ const server = http.createServer(async (req, res) => {
             const slot = Number(pathname.slice('/api/accounts/'.length))
             if (!Number.isInteger(slot) || slot < 1) return sendJson(res, 400, { error: '账号编号无效' })
             const deleteSession = url.searchParams.get('deleteSession') === '1'
-            const targetAcc = getActiveAccounts(PROJECT_ROOT).find(a => a.slot === slot)
 
             if (deleteSession) {
                 const extLock = getExternalGuardLock()
-                if (pm.getStatus().state !== 'idle' || loginState.running || extLock) {
+                if (pm.getStatus().state !== 'idle' || loginState.running || startingRun || extLock) {
                     return sendJson(res, 409, { error: '当前有任务或手动登录正在运行，无法同时清除本地会话。' })
                 }
             }
 
-            const resDel = deleteAccount(ENV_PATH, slot)
+            const { targetAcc, resDel } = await runEnvWrite(() => {
+                const acc = getActiveAccounts(PROJECT_ROOT).find(a => a.slot === slot)
+                const del = deleteAccount(ENV_PATH, slot)
+                return { targetAcc: acc, resDel: del }
+            })
             let sessionRemoved = 0
             if (targetAcc?.email) {
                 clearCompletedToday(PROJECT_ROOT, targetAcc.email)
@@ -1016,17 +1352,23 @@ const server = http.createServer(async (req, res) => {
             const body = await readJsonBody(req)
             const email = String(body.email || '').trim()
             const platform = ['both', 'desktop', 'mobile'].includes(body.platform) ? body.platform : 'both'
-            if (!email) return sendJson(res, 400, { error: '缺少账号邮箱' })
+            if (!EMAIL_RE.test(email)) return sendJson(res, 400, { error: '请输入有效的微软邮箱地址。' })
             const state = startManualLogin({ email, platform, fresh: Boolean(body.fresh) })
             return sendJson(res, 202, { ok: true, login: state })
         }
 
         if (method === 'DELETE' && pathname.startsWith('/api/sessions/')) {
             const extLock = getExternalGuardLock()
-            if (pm.getStatus().state !== 'idle' || loginState.running || extLock) {
+            if (pm.getStatus().state !== 'idle' || loginState.running || startingRun || extLock) {
                 return sendJson(res, 409, { error: '当前有任务或手动登录正在运行，请先停止后再清除会话。' })
             }
-            const email = decodeURIComponent(pathname.slice('/api/sessions/'.length)).trim()
+            let email
+            try {
+                email = decodeURIComponent(pathname.slice('/api/sessions/'.length)).trim()
+            } catch {
+                return sendJson(res, 400, { error: '邮箱参数编码无效。' })
+            }
+            if (!email) return sendJson(res, 400, { error: '缺少账号邮箱。' })
             const loaded = loadConfigSafe(PROJECT_ROOT)
             const sessionPath = typeof loaded?.data?.sessionPath === 'string' ? loaded.data.sessionPath : 'sessions'
             const result = deleteStoredSessions(PROJECT_ROOT, sessionPath, email)
@@ -1036,25 +1378,67 @@ const server = http.createServer(async (req, res) => {
 
         if (method === 'PATCH' && pathname === '/api/config') {
             const body = await readJsonBody(req)
-            const current = readConfig(PROJECT_ROOT).data
-            const merged = deepMerge(current, body)
-            const validated = await validateConfig(merged, { projectRoot: PROJECT_ROOT })
-            if (!validated.ok) {
-                return sendJson(res, 422, { error: '配置校验未通过', details: validated.errors })
+            const outcome = await runConfigWrite(async () => {
+                const cleanPatch = stripRedactedSecrets(body)
+                const current = readConfig(PROJECT_ROOT).data
+                const merged = deepMerge(current, cleanPatch)
+                const validated = await validateConfig(merged, { projectRoot: PROJECT_ROOT })
+                if (!validated.ok) {
+                    return { ok: false, errors: validated.errors }
+                }
+                const finalCfg = validated.value ?? merged
+                writeConfigAtomic(PROJECT_ROOT, finalCfg)
+                return { ok: true, config: finalCfg }
+            })
+            if (!outcome.ok) {
+                return sendJson(res, 422, { error: '配置校验未通过', details: outcome.errors })
             }
-            writeConfigAtomic(PROJECT_ROOT, validated.value ?? merged)
             pm.note('info', '已更新并保存 config.json（下次启动任务生效）。')
-            return sendJson(res, 200, { ok: true, config: validated.value ?? merged })
+            return sendJson(res, 200, { ok: true, config: redactSecrets(outcome.config) })
         }
 
         if (method === 'PUT' && pathname === '/api/guard') {
             const body = await readJsonBody(req)
+            if (body.expectedCountry !== undefined) {
+                const c = String(body.expectedCountry || '').trim().toUpperCase()
+                if (!/^[A-Z]{2}$/.test(c)) {
+                    return sendJson(res, 400, { error: '期望出口国家码必须是两位大写字母，例如 CN 或 US。' })
+                }
+            }
+            if (body.bootDelayMinutes !== undefined) {
+                const d = Number(body.bootDelayMinutes)
+                if (!Number.isFinite(d) || d < 0 || d > 60) {
+                    return sendJson(res, 400, { error: '开机延迟分钟数必须是 0~60 之间的数字。' })
+                }
+            }
+            const prevGuard = loadGuardConfig(PROJECT_ROOT)
             const saved = saveGuardConfig(body, PROJECT_ROOT)
+            let taskSynced = false
+            let taskSyncError = null
+            if (saved.bootDelayMinutes !== prevGuard.bootDelayMinutes) {
+                const task = await queryScheduledTask()
+                if (task?.installed) {
+                    try {
+                        await runPowerShellScript('install-task.ps1', [
+                            '-DelayMinutes',
+                            String(saved.bootDelayMinutes)
+                        ])
+                        taskSynced = true
+                        pm.note(
+                            'info',
+                            `[定时任务] 检测到延迟变更为 ${saved.bootDelayMinutes} 分钟，已自动同步更新 Windows 开机任务。`
+                        )
+                    } catch (syncErr) {
+                        taskSyncError = syncErr instanceof Error ? syncErr.message : String(syncErr)
+                        pm.note('warn', `[定时任务] 自动同步延迟失败（护栏配置已保存）：${taskSyncError}`)
+                    }
+                }
+            }
             pm.note(
                 'info',
                 `已保存防误触护栏配置（默认国家=${saved.expectedCountry}，开机延迟=${saved.bootDelayMinutes}分钟）。`
             )
-            return sendJson(res, 200, { ok: true, guard: saved })
+            return sendJson(res, 200, { ok: true, guard: saved, taskSynced, ...(taskSyncError ? { taskSyncError } : {}) })
         }
 
         if (method === 'POST' && pathname === '/api/guard/reset-today') {
@@ -1072,6 +1456,9 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (method === 'POST' && pathname === '/api/start') {
+            if (startingRun) {
+                return sendJson(res, 409, { error: '正在执行启动前校验，请勿重复提交。', code: 'ALREADY_STARTING' })
+            }
             if (loginState.running) {
                 return sendJson(res, 409, { error: '当前正在手动登录，请先完成登录再启动任务。', code: 'LOGIN_ACTIVE' })
             }
@@ -1086,84 +1473,93 @@ const server = http.createServer(async (req, res) => {
                 return sendJson(res, 409, { error: '任务已在运行中，请勿重复启动。', code: 'ALREADY_RUNNING' })
             }
 
-            const body = await readJsonBody(req)
-            const targetSlot =
-                body.slot != null && body.slot !== '' && Number.isInteger(Number(body.slot))
-                    ? Number(body.slot)
-                    : null
-            const bypassGuard = Boolean(body.bypassGuard)
-
-            let accountsToRun = []
-            let skippedNotice = null
-
-            if (!bypassGuard) {
-                const check = await evaluateGuard({
-                    projectRoot: PROJECT_ROOT,
-                    force: Boolean(body.ignoreToday),
-                    targetSlot
-                })
-                if (!check.allowed) {
-                    pm.note('warn', `[护栏拦截] ${check.blockReason}`)
-                    return sendJson(res, 409, {
-                        error: check.blockReason,
-                        code: check.blockCode,
-                        guardCheck: check
-                    })
-                }
-                accountsToRun = check.passedAccounts
-                if (check.partial) {
-                    skippedNotice = `已跳过 ${check.blockedAccounts.length} 个异常账号（${check.blockedAccounts.map(b => `${b.email}:${b.blockCode}`).join('、')}），继续运行其余 ${accountsToRun.length} 个账号。`
-                    pm.note('warn', `[部分放行] ${skippedNotice}`)
-                } else {
-                    pm.note(
-                        'info',
-                        `[护栏通过] 放行 ${accountsToRun.length} 个账号：${accountsToRun.map(a => `#${a.slot} ${a.email}`).join('、')}`
-                    )
-                }
-            } else {
-                const all = getActiveAccounts(PROJECT_ROOT)
-                accountsToRun = targetSlot != null ? all.filter(a => a.slot === targetSlot) : all
-                if (!accountsToRun.length) {
-                    return sendJson(res, 400, { error: '未找到可运行的账号配置。' })
-                }
-                pm.note('warn', `[强制启动] 已跳过护栏校验直接启动 ${accountsToRun.length} 个账号。`)
-            }
-
-            const lockRes = acquireRunLock({
-                projectRoot: PROJECT_ROOT,
-                source: 'console',
-                pid: process.pid,
-                logFile: null
-            })
-            if (!lockRes.acquired) {
-                const holderPid = lockRes.existing?.childPid || lockRes.existing?.pid || '未知'
-                const msg = `检测到后台已有任务正在运行（PID ${holderPid}），已阻止重复启动！`
-                pm.note('warn', `[防重复启动] ${msg}`)
-                return sendJson(res, 409, { error: msg, code: 'LOCK_BUSY', externalGuard: lockRes.existing })
-            }
-
+            startingRun = true
             try {
-                // 防止单号补跑/部分放行时被 dist/index.js 的全局 last-success.txt 误跳过
-                clearGlobalLastSuccessIfToday(PROJECT_ROOT)
-                const envOverrides = buildRunEnvForSlots(
-                    PROJECT_ROOT,
-                    accountsToRun.map(a => a.slot)
-                )
-                currentConsoleRunAccounts = accountsToRun.map(a => ({ slot: a.slot, email: a.email }))
-                const info = pm.start({ env: envOverrides })
-                if (info.pid) {
-                    updateRunLock({ childPid: info.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
+                const body = await readJsonBody(req)
+                let targetSlot = null
+                if (body.slot != null && body.slot !== '') {
+                    const n = Number(body.slot)
+                    if (!Number.isInteger(n) || n < 1) {
+                        return sendJson(res, 400, { error: '账号槽位编号必须是正整数。' })
+                    }
+                    targetSlot = n
                 }
-                return sendJson(res, 202, {
-                    ok: true,
-                    accountsToRun: currentConsoleRunAccounts,
-                    skippedNotice,
-                    ...info
+                const bypassGuard = Boolean(body.bypassGuard)
+
+                let accountsToRun = []
+                let skippedNotice = null
+
+                if (!bypassGuard) {
+                    const check = await evaluateGuard({
+                        projectRoot: PROJECT_ROOT,
+                        force: Boolean(body.ignoreToday),
+                        targetSlot
+                    })
+                    if (!check.allowed) {
+                        pm.note('warn', `[护栏拦截] ${check.blockReason}`)
+                        return sendJson(res, 409, {
+                            error: check.blockReason,
+                            code: check.blockCode,
+                            guardCheck: check
+                        })
+                    }
+                    accountsToRun = check.passedAccounts
+                    if (check.partial) {
+                        skippedNotice = `已跳过 ${check.blockedAccounts.length} 个异常账号（${check.blockedAccounts.map(b => `${b.email}:${b.blockCode}`).join('、')}），继续运行其余 ${accountsToRun.length} 个账号。`
+                        pm.note('warn', `[部分放行] ${skippedNotice}`)
+                    } else {
+                        pm.note(
+                            'info',
+                            `[护栏通过] 放行 ${accountsToRun.length} 个账号：${accountsToRun.map(a => `#${a.slot} ${a.email}`).join('、')}`
+                        )
+                    }
+                } else {
+                    const all = getActiveAccounts(PROJECT_ROOT)
+                    accountsToRun = targetSlot != null ? all.filter(a => a.slot === targetSlot) : all
+                    if (!accountsToRun.length) {
+                        return sendJson(res, 400, { error: '未找到可运行的账号配置。' })
+                    }
+                    pm.note('warn', `[强制启动] 已跳过护栏校验直接启动 ${accountsToRun.length} 个账号。`)
+                }
+
+                const lockRes = acquireRunLock({
+                    projectRoot: PROJECT_ROOT,
+                    source: 'console',
+                    pid: process.pid,
+                    logFile: null
                 })
-            } catch (err) {
-                currentConsoleRunAccounts = []
-                releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
-                throw err
+                if (!lockRes.acquired) {
+                    const holderPid = lockRes.existing?.childPid || lockRes.existing?.pid || '未知'
+                    const msg = `检测到后台已有任务正在运行（PID ${holderPid}），已阻止重复启动！`
+                    pm.note('warn', `[防重复启动] ${msg}`)
+                    return sendJson(res, 409, { error: msg, code: 'LOCK_BUSY', externalGuard: lockRes.existing })
+                }
+
+                try {
+                    // 防止单号补跑/部分放行时被 dist/index.js 的全局 last-success.txt 误跳过
+                    clearGlobalLastSuccessIfToday(PROJECT_ROOT)
+                    const envOverrides = buildRunEnvForSlots(
+                        PROJECT_ROOT,
+                        accountsToRun.map(a => a.slot)
+                    )
+                    currentConsoleRunAccounts = accountsToRun.map(a => ({ slot: a.slot, email: a.email }))
+                    const info = pm.start({ env: envOverrides })
+                    if (info.pid) {
+                        updateRunLock({ childPid: info.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
+                    }
+                    return sendJson(res, 202, {
+                        ok: true,
+                        accountsToRun: currentConsoleRunAccounts,
+                        skippedNotice,
+                        ...info
+                    })
+                } catch (err) {
+                    currentConsoleRunAccounts = []
+                    releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+                    throw err
+                }
+            } finally {
+                startingRun = false
             }
         }
 
@@ -1207,16 +1603,33 @@ const server = http.createServer(async (req, res) => {
 
         if (method === 'POST' && pathname === '/api/shutdown') {
             sendJson(res, 202, { ok: true })
-            setTimeout(() => {
-                if (pm.getStatus().state !== 'idle') pm.stop({ force: true }).catch(() => {})
-                releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+            setTimeout(async () => {
+                for (const client of [...sseClients]) {
+                    sseClients.delete(client)
+                    try {
+                        if (!client.writableEnded && !client.destroyed) client.end()
+                    } catch {}
+                    try {
+                        client.destroy?.()
+                    } catch {}
+                }
+                if (pm.getStatus().state !== 'idle') {
+                    await Promise.race([
+                        pm.stop({ force: true }).catch(() => {}),
+                        new Promise(r => setTimeout(r, 800))
+                    ])
+                }
                 if (loginChild && !loginChild.killed) {
                     try {
                         loginChild.kill()
                     } catch {}
                 }
+                releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+                const forceTimer = setTimeout(() => process.exit(0), 1200)
+                forceTimer.unref?.()
                 server.close(() => process.exit(0))
-            }, 80)
+                server.closeAllConnections?.()
+            }, 40)
             return
         }
 
@@ -1225,9 +1638,11 @@ const server = http.createServer(async (req, res) => {
         const status =
             err?.code === 'BAD_REQUEST'
                 ? 400
-                : err?.code === 'CONFLICT' || err?.code === 'ALREADY_RUNNING' || err?.code === 'NOT_RUNNING'
-                  ? 409
-                  : 500
+                : err?.code === 'PAYLOAD_TOO_LARGE'
+                  ? 413
+                  : err?.code === 'CONFLICT' || err?.code === 'ALREADY_RUNNING' || err?.code === 'NOT_RUNNING'
+                    ? 409
+                    : 500
         return sendJson(res, status, { error: err instanceof Error ? err.message : String(err) })
     }
 })

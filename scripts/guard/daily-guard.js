@@ -1,7 +1,49 @@
 import fs from 'node:fs'
+import net from 'node:net'
 import path from 'node:path'
-import { execFile, spawn } from 'node:child_process'
+import crypto from 'node:crypto'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+
+function resolveSystemBin(binName) {
+    if (process.platform !== 'win32') return binName
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+    const map = {
+        'curl.exe': path.join(sysRoot, 'System32', 'curl.exe'),
+        'taskkill.exe': path.join(sysRoot, 'System32', 'taskkill.exe'),
+        taskkill: path.join(sysRoot, 'System32', 'taskkill.exe'),
+        'tasklist.exe': path.join(sysRoot, 'System32', 'tasklist.exe'),
+        tasklist: path.join(sysRoot, 'System32', 'tasklist.exe'),
+        'powershell.exe': path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    }
+    const target = map[binName] || path.join(sysRoot, 'System32', binName)
+    return fs.existsSync(target) ? target : binName
+}
+
+function writeFileAtomicSync(filePath, content) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const tmp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`
+    try {
+        fs.writeFileSync(tmp, content, 'utf8')
+        try {
+            fs.renameSync(tmp, filePath)
+        } catch (err) {
+            if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+                fs.copyFileSync(tmp, filePath)
+                try {
+                    fs.unlinkSync(tmp)
+                } catch {}
+            } else {
+                throw err
+            }
+        }
+    } catch (err) {
+        try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+        } catch {}
+        throw err
+    }
+}
 
 import { listAccounts } from '../api/envEditor.js'
 import { listStoredSessions } from '../api/sessionStore.js'
@@ -109,9 +151,7 @@ export function saveGuardConfig(patch, projectRoot = PROJECT_ROOT) {
     }
 
     const filePath = path.join(projectRoot, 'guard-config.json')
-    const tmp = `${filePath}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
-    fs.renameSync(tmp, filePath)
+    writeFileAtomicSync(filePath, JSON.stringify(next, null, 2) + '\n')
     return next
 }
 
@@ -141,10 +181,9 @@ export function readDailyStatus(projectRoot = PROJECT_ROOT) {
 
 function writeDailyStatus(projectRoot, data) {
     const filePath = getDailyStatusPath(projectRoot)
-    fs.mkdirSync(path.dirname(filePath), { recursive: true })
-    const tmp = `${filePath}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
-    fs.renameSync(tmp, filePath)
+    try {
+        writeFileAtomicSync(filePath, JSON.stringify(data, null, 2) + '\n')
+    } catch {}
 }
 
 export function clearGlobalLastSuccessIfToday(projectRoot = PROJECT_ROOT) {
@@ -288,7 +327,9 @@ export function buildRunEnvForSlots(projectRoot = PROJECT_ROOT, slotsToRun = [])
         if (/^ACCOUNT_\d+_/.test(key)) envOverrides[key] = ''
     }
 
+    const totalActive = getActiveAccounts(projectRoot).length
     const uniqueSlots = [...new Set(slotsToRun.map(Number).filter(n => Number.isInteger(n) && n >= 1))]
+    envOverrides.MRS_SUBSET_RUN = uniqueSlots.length < totalActive ? '1' : '0'
     uniqueSlots.forEach((slot, idx) => {
         const srcPrefix = `ACCOUNT_${slot}_`
         const dstPrefix = `ACCOUNT_${idx + 1}_`
@@ -308,7 +349,7 @@ export function resolveAccountExpectedCountry(account, guardConfig) {
     return String(guardConfig?.expectedCountry || 'CN').trim().toUpperCase()
 }
 
-const PROXY_AUTH_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks4a:'])
+const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks4:'])
 
 export function buildProxyUrlFromAccount(account, rawEnv = null) {
     if (!account?.proxyUrl) return null
@@ -316,14 +357,15 @@ export function buildProxyUrlFromAccount(account, rawEnv = null) {
     if (!raw) return null
     const port = Number(account.proxyPort)
     const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
-    const base = hasScheme ? raw : `http://${raw}`
+    const base = (hasScheme ? raw : `http://${raw}`).replace(/^socks5h:\/\//i, 'socks5://')
     try {
         const u = new URL(base)
+        if (!ALLOWED_PROXY_PROTOCOLS.has(u.protocol)) return null
         if (Number.isInteger(port) && port >= 1 && port <= 65535 && !u.port) {
             u.port = String(port)
         }
         // 如配置了代理用户名/密码，探测出口 IP 时按需携带（支持 HTTP/HTTPS/SOCKS，绝不写入日志）
-        if (rawEnv && account.slot && !u.username && PROXY_AUTH_PROTOCOLS.has(u.protocol)) {
+        if (rawEnv && account.slot && !u.username && ALLOWED_PROXY_PROTOCOLS.has(u.protocol)) {
             const user = rawEnv[`ACCOUNT_${account.slot}_PROXY_USERNAME`]
             const pass = rawEnv[`ACCOUNT_${account.slot}_PROXY_PASSWORD`]
             if (user && pass) {
@@ -356,15 +398,113 @@ function sanitizeErrorMessage(err, proxyUrl) {
     return msg.split(proxyUrl).join(safe)
 }
 
+function safeDecodeURIComponent(val) {
+    try {
+        return decodeURIComponent(val)
+    } catch {
+        return val
+    }
+}
+
+function escapeCurlConfigValue(val) {
+    const str = String(val ?? '')
+    if (/[\r\n\0]/.test(str)) {
+        throw new Error('代理参数包含非法控制字符')
+    }
+    return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+function buildCurlProxyConfigText(proxyUrl) {
+    const normalized = String(proxyUrl).trim().replace(/^socks5h:\/\//i, 'socks5://')
+    const u = new URL(normalized)
+    if (!ALLOWED_PROXY_PROTOCOLS.has(u.protocol) || !u.hostname) {
+        throw new Error('不支持的代理协议或主机名')
+    }
+    const hostPort = u.port ? `${u.hostname}:${u.port}` : u.hostname
+    const lines = [`proxy = "${escapeCurlConfigValue(`${u.protocol}//${hostPort}`)}"`]
+    if (u.username || u.password) {
+        const user = safeDecodeURIComponent(u.username)
+        const pass = safeDecodeURIComponent(u.password)
+        lines.push(`proxy-user = "${escapeCurlConfigValue(`${user}:${pass}`)}"`)
+    }
+    return lines.join('\n') + '\n'
+}
+
 function fetchViaCurl(url, proxyUrl, timeoutSec = 6) {
     return new Promise((resolve, reject) => {
+        let parsedTarget
+        try {
+            parsedTarget = new URL(url)
+        } catch {
+            return reject(new Error('无效的目标 URL'))
+        }
+        if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+            return reject(new Error('不支持的目标协议'))
+        }
+
+        let curlConfig = ''
+        if (proxyUrl) {
+            try {
+                curlConfig = buildCurlProxyConfigText(proxyUrl)
+            } catch (err) {
+                return reject(new Error(sanitizeErrorMessage(err, proxyUrl)))
+            }
+        }
+
+        const curlBin = resolveSystemBin('curl.exe')
         const args = ['-fsSL', '--max-time', String(timeoutSec), '-A', 'MRS-Guard/1.0']
-        if (proxyUrl) args.push('-x', proxyUrl)
-        args.push(url)
-        execFile('curl.exe', args, { timeout: (timeoutSec + 2) * 1000, windowsHide: true }, (err, stdout) => {
-            if (err) return reject(new Error(sanitizeErrorMessage(err, proxyUrl)))
-            resolve(stdout)
+        if (curlConfig) args.push('-K', '-')
+        args.push('--', url)
+
+        const child = spawn(curlBin, args, {
+            stdio: [curlConfig ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+            windowsHide: true
         })
+
+        let settled = false
+        let stdout = ''
+        let stderr = ''
+        const maxBytes = 512 * 1024
+
+        const finish = (err, out) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            if (err) return reject(new Error(sanitizeErrorMessage(err, proxyUrl)))
+            resolve(out)
+        }
+
+        const timer = setTimeout(() => {
+            try {
+                child.kill()
+            } catch {}
+            finish(new Error(`curl timeout after ${timeoutSec + 2}s`))
+        }, (timeoutSec + 2) * 1000)
+
+        child.stdout?.on('data', chunk => {
+            if (stdout.length < maxBytes) {
+                stdout += chunk.toString('utf8')
+            }
+        })
+        child.stderr?.on('data', chunk => {
+            if (stderr.length < 4096) {
+                stderr += chunk.toString('utf8')
+            }
+        })
+        child.once('error', err => finish(err))
+        child.once('close', code => {
+            if (code === 0) {
+                finish(null, stdout)
+            } else {
+                const detail = stderr.trim() || `curl exited with code ${code}`
+                finish(new Error(detail))
+            }
+        })
+
+        if (curlConfig && child.stdin) {
+            child.stdin.on('error', () => {})
+            child.stdin.end(curlConfig, 'utf8')
+        }
     })
 }
 
@@ -414,6 +554,11 @@ const IPIP_COUNTRY_MAP = {
     瑞典: 'SE'
 }
 
+function sanitizeIp(val) {
+    const str = String(val ?? '').trim()
+    return net.isIP(str) ? str : ''
+}
+
 const IP_PROVIDERS = [
     {
         name: 'ipinfo.io',
@@ -422,7 +567,7 @@ const IP_PROVIDERS = [
             const d = JSON.parse(raw)
             if (!d?.country) return null
             return {
-                ip: d.ip || '',
+                ip: sanitizeIp(d.ip),
                 countryCode: String(d.country).toUpperCase(),
                 countryName: d.country,
                 location: [d.country, d.region, d.city].filter(Boolean).join(' / '),
@@ -437,7 +582,7 @@ const IP_PROVIDERS = [
             const d = JSON.parse(raw)
             if (!d?.country) return null
             return {
-                ip: d.ip || '',
+                ip: sanitizeIp(d.ip),
                 countryCode: String(d.country).toUpperCase(),
                 countryName: d.country,
                 location: d.country,
@@ -461,7 +606,7 @@ const IP_PROVIDERS = [
             }
             if (!countryCode) return null
             return {
-                ip: d.data.ip || '',
+                ip: sanitizeIp(d.data.ip),
                 countryCode,
                 countryName: first === '中国' && countryCode !== 'CN' ? second : first,
                 location: loc.join(' / '),
@@ -700,8 +845,8 @@ export async function evaluateGuard({ projectRoot = PROJECT_ROOT, force = false,
 
 export function sendWindowsNotification(title, message, level = 'Info') {
     if (process.platform !== 'win32') return
-    const safeTitle = String(title).replace(/'/g, "''").slice(0, 120)
-    const safeMsg = String(message).replace(/'/g, "''").slice(0, 260)
+    const safeTitle = String(title ?? '').slice(0, 120).replace(/'/g, "''")
+    const safeMsg = String(message ?? '').slice(0, 260).replace(/'/g, "''")
     const icon = level === 'Error' ? 'Error' : level === 'Warning' ? 'Warning' : 'Info'
     const ps = `
 Add-Type -AssemblyName System.Windows.Forms
@@ -716,24 +861,68 @@ Start-Sleep -Seconds 8
 $n.Dispose()
 `.trim()
     try {
-        const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true
-        })
+        const child = spawn(
+            resolveSystemBin('powershell.exe'),
+            ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps],
+            {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+            }
+        )
+        child.on('error', () => {})
         child.unref()
     } catch {}
 }
 
-function isPidAlive(pid) {
+const PID_VERIFY_TTL_MS = 15000
+const pidVerifyCache = new Map()
+
+function queryProcessExeWin32(pid) {
+    try {
+        const out = execFileSync(
+            resolveSystemBin('tasklist.exe'),
+            ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+            { encoding: 'utf8', timeout: 2000, windowsHide: true }
+        )
+        for (const line of String(out || '').split(/\r?\n/)) {
+            const match = /^"([^"]+)","(\d+)"/.exec(line.trim())
+            if (match && Number(match[2]) === pid) {
+                return match[1].toLowerCase()
+            }
+        }
+    } catch {}
+    return null
+}
+
+export function isPidAlive(pid, expectedExe = 'node.exe', { bypassCache = false } = {}) {
     const n = Number(pid)
     if (!Number.isInteger(n) || n <= 0) return false
     try {
         process.kill(n, 0)
-        return true
-    } catch (err) {
-        return err?.code === 'EPERM'
+    } catch {
+        pidVerifyCache.delete(n)
+        return false
     }
+
+    const normalizedExpected = String(expectedExe || 'node.exe').trim().toLowerCase()
+    if (n === process.pid) {
+        return path.basename(process.execPath).toLowerCase() === normalizedExpected
+    }
+    if (process.platform !== 'win32') return true
+    const cached = pidVerifyCache.get(n)
+    if (!bypassCache && cached && Date.now() - cached.verifiedAt < PID_VERIFY_TTL_MS) {
+        return cached.exe === normalizedExpected
+    }
+
+    const actualExe = queryProcessExeWin32(n)
+    if (actualExe && actualExe === normalizedExpected) {
+        pidVerifyCache.set(n, { exe: actualExe, verifiedAt: Date.now() })
+        return true
+    }
+
+    pidVerifyCache.delete(n)
+    return false
 }
 
 export function getGuardLogPath(projectRoot = PROJECT_ROOT, dateKey = todayKey()) {
@@ -747,16 +936,20 @@ export function getRunLockPath(projectRoot = PROJECT_ROOT) {
 export function readActiveRunLock(projectRoot = PROJECT_ROOT) {
     const lockPath = getRunLockPath(projectRoot)
     if (!fs.existsSync(lockPath)) return null
+    let rawText = null
     try {
-        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+        rawText = fs.readFileSync(lockPath, 'utf8')
+        const raw = JSON.parse(rawText)
         const pid = Number(raw?.pid)
         const childPid = raw?.childPid != null ? Number(raw.childPid) : null
-        const pidAlive = isPidAlive(pid)
-        const childAlive = childPid != null && isPidAlive(childPid)
+        const expectedExe = typeof raw?.exe === 'string' && raw.exe.trim() ? raw.exe.trim() : 'node.exe'
+        const pidAlive = isPidAlive(pid, expectedExe)
+        const childAlive = childPid != null && isPidAlive(childPid, expectedExe)
         if (pidAlive || childAlive) {
             return {
                 pid: Number.isInteger(pid) && pid > 0 ? pid : null,
                 childPid: Number.isInteger(childPid) && childPid > 0 ? childPid : null,
+                exe: expectedExe,
                 pidAlive,
                 childAlive,
                 source: raw?.source === 'console' ? 'console' : 'guard',
@@ -766,7 +959,9 @@ export function readActiveRunLock(projectRoot = PROJECT_ROOT) {
         }
     } catch {}
     try {
-        fs.unlinkSync(lockPath)
+        if (rawText === null || fs.readFileSync(lockPath, 'utf8') === rawText) {
+            fs.unlinkSync(lockPath)
+        }
     } catch {}
     return null
 }
@@ -781,12 +976,14 @@ export function acquireRunLock({
     const lockPath = getRunLockPath(projectRoot)
     fs.mkdirSync(path.dirname(lockPath), { recursive: true })
 
+    const startedAt = new Date().toISOString()
     const payload = JSON.stringify(
         {
             pid,
             childPid,
+            exe: 'node.exe',
             source,
-            startedAt: new Date().toISOString(),
+            startedAt,
             logFile
         },
         null,
@@ -805,7 +1002,7 @@ export function acquireRunLock({
             fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' })
             return {
                 acquired: true,
-                lock: { pid, childPid, source, startedAt: new Date().toISOString(), logFile }
+                lock: { pid, childPid, exe: 'node.exe', source, startedAt, logFile }
             }
         } catch (err) {
             if (err?.code !== 'EEXIST') throw err
@@ -822,10 +1019,8 @@ export function updateRunLock(patch, { projectRoot = PROJECT_ROOT, expectedPid =
     try {
         const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
         if (expectedPid != null && Number(current?.pid) !== Number(expectedPid)) return false
-        const next = { ...current, ...patch }
-        const tmp = `${lockPath}.${process.pid}.tmp`
-        fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
-        fs.renameSync(tmp, lockPath)
+        const next = { exe: 'node.exe', ...current, ...patch }
+        writeFileAtomicSync(lockPath, JSON.stringify(next, null, 2))
         return true
     } catch {
         return false
@@ -846,14 +1041,21 @@ export function releaseRunLock({ projectRoot = PROJECT_ROOT, expectedPid = proce
     }
 }
 
-export function stopProcessTree(pid) {
+export function stopProcessTree(pid, expectedExe = 'node.exe') {
     const n = Number(pid)
-    if (!Number.isInteger(n) || n <= 0 || !isPidAlive(n)) return Promise.resolve(false)
+    if (!Number.isInteger(n) || n <= 0 || !isPidAlive(n, expectedExe, { bypassCache: true })) {
+        return Promise.resolve(false)
+    }
     if (process.platform === 'win32') {
         return new Promise(resolve => {
-            execFile('taskkill', ['/PID', String(n), '/T', '/F'], { timeout: 8000, windowsHide: true }, err => {
-                resolve(!err || !isPidAlive(n))
-            })
+            execFile(
+                resolveSystemBin('taskkill.exe'),
+                ['/PID', String(n), '/T', '/F'],
+                { timeout: 8000, windowsHide: true },
+                err => {
+                    resolve(!err || !isPidAlive(n, expectedExe, { bypassCache: true }))
+                }
+            )
         })
     }
     try {
@@ -869,12 +1071,20 @@ export async function stopExternalGuard(projectRoot = PROJECT_ROOT) {
     if (!active || active.source !== 'guard') {
         return { stopped: false, reason: '没有正在运行的开机定时任务。' }
     }
-    if (active.childPid) await stopProcessTree(active.childPid)
-    if (active.pid) await stopProcessTree(active.pid)
+    const expectedExe = active.exe || 'node.exe'
+    if (active.childPid) await stopProcessTree(active.childPid, expectedExe)
+    if (active.pid) await stopProcessTree(active.pid, expectedExe)
     try {
         const lockPath = getRunLockPath(projectRoot)
-        if (fs.existsSync(lockPath) && !isPidAlive(active.pid) && !isPidAlive(active.childPid)) {
-            fs.unlinkSync(lockPath)
+        if (
+            fs.existsSync(lockPath) &&
+            !isPidAlive(active.pid, expectedExe, { bypassCache: true }) &&
+            !isPidAlive(active.childPid, expectedExe, { bypassCache: true })
+        ) {
+            const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+            if (Number(current?.pid) === Number(active.pid) && current?.startedAt === active.startedAt) {
+                fs.unlinkSync(lockPath)
+            }
         }
     } catch {}
     return { stopped: true, pid: active.pid, childPid: active.childPid }
@@ -882,14 +1092,18 @@ export async function stopExternalGuard(projectRoot = PROJECT_ROOT) {
 
 function appendGuardLog(line) {
     const logPath = getGuardLogPath(PROJECT_ROOT)
-    fs.mkdirSync(path.dirname(logPath), { recursive: true })
     const stamp = new Date().toLocaleString('zh-CN', { hour12: false })
     const text = `[${stamp}] ${line}`
     console.log(text)
-    fs.appendFileSync(logPath, text + '\n', 'utf8')
+    try {
+        fs.mkdirSync(path.dirname(logPath), { recursive: true })
+        fs.appendFileSync(logPath, text + '\n', 'utf8')
+    } catch {}
 }
 
 async function runCli() {
+    process.stdout?.on?.('error', () => {})
+    process.stderr?.on?.('error', () => {})
     ensureLocalConfigFiles(PROJECT_ROOT)
     const pruned = pruneOldLogs(PROJECT_ROOT, 14)
 
@@ -897,7 +1111,16 @@ async function runCli() {
     const dryRun = argv.includes('--dry-run')
     const force = argv.includes('--force')
     const slotIdx = argv.indexOf('--slot')
-    const targetSlot = slotIdx !== -1 && argv[slotIdx + 1] ? Number(argv[slotIdx + 1]) : null
+    let targetSlot = null
+    if (slotIdx !== -1) {
+        const rawSlot = argv[slotIdx + 1]
+        const parsedSlot = Number(rawSlot)
+        if (!rawSlot || !Number.isInteger(parsedSlot) || parsedSlot < 1) {
+            appendGuardLog(`[ERROR] 无效的 --slot 参数：${rawSlot ?? '(空)'}（必须为正整数）。`)
+            process.exit(1)
+        }
+        targetSlot = parsedSlot
+    }
     const logPath = getGuardLogPath(PROJECT_ROOT)
 
     if (pruned > 0) {
@@ -1019,7 +1242,9 @@ async function runCli() {
         const handleChunk = (source, chunk) => {
             const text = chunk.toString('utf8')
             process.stdout.write(text)
-            fs.appendFileSync(logPath, text, 'utf8')
+            try {
+                fs.appendFileSync(logPath, text, 'utf8')
+            } catch {}
             if (/Fraud_UserWarning|BotScore|ACCOUNT_LOCKED|locked/i.test(text)) sawBotWarning = true
             if (/未配置密码|Login failed|LOGIN.*致命错误|无法返回登录方式/i.test(text)) sawLoginError = true
 
@@ -1046,11 +1271,16 @@ async function runCli() {
         })
     })
 
-    // 按账号精确标记今日已完成状态
+    // 按账号精确标记今日已完成状态（邮箱大小写归一化查找）
+    const accountStatsByLower = new Map(
+        Object.entries(runState.accounts || {}).map(([k, v]) => [String(k).trim().toLowerCase(), v])
+    )
+    const getAccountStat = email => accountStatsByLower.get(String(email || '').trim().toLowerCase())
+
     const succeededEmails = []
     for (const acc of result.passedAccounts) {
-        const stat = runState.accounts[acc.email]
-        if (stat?.success === true) {
+        const stat = getAccountStat(acc.email)
+        if (stat?.success === true && stat?.skipped !== true) {
             markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                 collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
                 balance: stat.finalPoints ?? stat.live?.balance ?? null
@@ -1058,11 +1288,11 @@ async function runCli() {
             succeededEmails.push(acc.email)
         }
     }
-    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控，也记录完成
+    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控/跳过，也记录完成
     if (exitCode === 0 && !sawBotWarning && !sawLoginError && succeededEmails.length === 0) {
         for (const acc of result.passedAccounts) {
-            const stat = runState.accounts[acc.email]
-            if (stat?.success !== false) {
+            const stat = getAccountStat(acc.email)
+            if (stat?.success !== false && stat?.skipped !== true) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                     collected: stat?.live?.gained ?? 0,
                     balance: stat?.live?.balance ?? null

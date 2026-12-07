@@ -78,15 +78,11 @@ class Browser {
             const sandboxDisabled = process.platform === 'linux' && runningAsRoot
             const sandboxArgs = sandboxDisabled ? ['--no-sandbox', '--disable-setuid-sandbox'] : []
 
-            const certArgs = ignoreCertificateErrors
-                ? ['--ignore-certificate-errors', '--ignore-certificate-errors-spki-list', '--ignore-ssl-errors']
-                : []
-
             if (ignoreCertificateErrors) {
                 this.bot.logger.warn(
                     this.bot.isMobile,
                     'BROWSER-SECURITY',
-                    'TLS 证书验证已被 proxy.ignoreCertificateErrors 禁用'
+                    '高风险警告：已启用 proxy.ignoreCertificateErrors（仅作用于上下文 ignoreHTTPSErrors），访问微软认证域名期间存在中间人劫持风险，非必要请关闭'
                 )
             }
 
@@ -125,7 +121,7 @@ class Browser {
                 ...(useRealChrome && { channel: 'chrome' as const }),
                 ...(useRealEdge && { channel: 'msedge' as const }),
                 ...(proxyConfig && { proxy: proxyConfig }),
-                args: [...Browser.BROWSER_ARGS, ...sandboxArgs, ...certArgs]
+                args: [...Browser.BROWSER_ARGS, ...sandboxArgs]
             })
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error)

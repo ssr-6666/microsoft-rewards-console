@@ -65,34 +65,54 @@ export function createRunState() {
     }
 }
 
+function findAccountKey(state, email) {
+    if (!email) return null
+    if (Object.hasOwn(state.accounts, email)) return email
+    const lower = String(email).toLowerCase()
+    for (const existing of state.order) {
+        if (existing.toLowerCase() === lower) return existing
+    }
+    return null
+}
+
 function ensureAccount(state, email) {
     if (!email) return null
-    if (!state.accounts[email]) {
-        state.accounts[email] = {
-            email,
-            geoLocale: null,
-            locale: null,
-            cachedRegion: null,
-            initialPoints: null,
-            collectedPoints: null,
-            finalPoints: null,
-            earnable: null, // { mobile, browser, app }; browser is the desktop search pool
-            searchSummary: null, // { mobile, desktop, bonus, total }
-            streakProtection: null, // { enabled, remainingDays, streakCounter, updatedAt }
-            edgeBrowsing: null, // background Edge activity progress and ETA
-            durationSeconds: null,
-            success: null,
-            error: null,
-            live: {
-                balance: null, // latest known available-points balance
-                gained: 0, // points earned so far this run (per this account)
-                bySource: {}, // keyed by normalized activity source
-                lastUpdateTs: null
-            }
+    const existingKey = findAccountKey(state, email)
+    if (existingKey) return state.accounts[existingKey]
+
+    const acc = {
+        email,
+        geoLocale: null,
+        locale: null,
+        cachedRegion: null,
+        initialPoints: null,
+        collectedPoints: null,
+        finalPoints: null,
+        earnable: null, // { mobile, browser, app }; browser is the desktop search pool
+        searchSummary: null, // { mobile, desktop, bonus, total }
+        streakProtection: null, // { enabled, remainingDays, streakCounter, updatedAt }
+        edgeBrowsing: null, // background Edge activity progress and ETA
+        durationSeconds: null,
+        success: null,
+        skipped: false,
+        partial: false,
+        error: null,
+        live: {
+            balance: null, // latest known available-points balance
+            gained: 0, // points earned so far this run (per this account)
+            bySource: {}, // keyed by normalized activity source
+            lastUpdateTs: null
         }
-        state.order.push(email)
     }
-    return state.accounts[email]
+    Object.defineProperty(acc, '_searchLive', {
+        value: { search: 0, bonus: 0 },
+        enumerable: false,
+        writable: true,
+        configurable: true
+    })
+    state.accounts[email] = acc
+    state.order.push(email)
+    return acc
 }
 
 // All patterns adapted for the Chinese-localized fork of Microsoft-Rewards-Script.
@@ -108,18 +128,28 @@ const RE = {
         /^快照完成 \| offers=(\d+) \| 可上报=(\d+) \| streaks=(\d+) \| 连续保护已启用=(true|false|null) \| 连续保护剩余天数=(\d+|null) \| 连续计数=(\d+|null) \| 等级=([^|]+) \| 账户=(\S+@\S+)$/,
     accountEnd:
         /^账户完成: (\S+) \| 获得积分=(-?\d+) \| 原余额=(\d+) \| 现余额=(\d+) \| 持续秒数=([\d.]+)/,
+    accountSkip: /^跳过账户:\s*(\S+?)(?:\s*\|\s*(.*))?$/,
+    accountPartial: /^账户中断但已获得部分积分\s*\|\s*(\S+?)\s*\|/,
     runEnd: /^全部账户完成 \| 处理账户数=(\d+) \| 获得积分=(-?\d+) \| 原余额=(\d+) \| 现余额=(\d+) \| 运行分钟数=([\d.]+)/,
     accountError: /^(\S+@\S+) \| 错误=([\s\S]+)$/,
     flowFailed: /(\S+@\S+) 的.*流程失败:/i,
     accountDelay: /^等待 ([\d.]+) 秒后开始下一个账户(?: \((\S+@\S+)\))?$/,
 
-    searchStart: /^开始必应搜索 \| 当前余额=(\d+)/,
+    searchStart: /^开始(?:必应|Bing)\s*搜索 \| (?:当前余额|currentBalance)=(\d+)/i,
     flowCollected: /^积分已收集 \| 获得积分=(-?\d+) \| 现余额=(\d+) \| 账户=(\S+@\S+)/
 }
 
 function numericField(message, name) {
     const match = message.match(new RegExp(`(?:^| \\| )${name}=(-?\\d+(?:\\.\\d+)?)(?= \\| |$)`))
     return match ? Number(match[1]) : null
+}
+
+function firstNumericField(message, names) {
+    for (const name of names) {
+        const val = numericField(message, name)
+        if (val != null) return val
+    }
+    return null
 }
 
 function fractionField(message, name) {
@@ -132,15 +162,31 @@ function eventTime(entry) {
 }
 
 function accountEmailForEntry(state, entry) {
-    return (entry.user && state.userToEmail[entry.user]) || state.currentEmail || null
+    if (entry.user) {
+        const mapped = state.userToEmail[entry.user] || state.userToEmail[String(entry.user).toLowerCase()]
+        if (mapped) return mapped
+    }
+    return state.currentEmail || null
 }
 
 function pointEventSource(title, message) {
     switch (title) {
         case 'SEARCH-BING':
-            return message.startsWith('必应搜索完成') ? 'search' : null
+            if (message.startsWith('获得积分=')) return 'search-live'
+            if (message.startsWith('必应搜索完成') || message.startsWith('Bing 搜索完成')) return 'search-summary'
+            return null
         case 'SEARCH-BONUS':
-            return message.startsWith('必应搜索完成') ? 'bonus' : null
+            if (message.startsWith('获得积分=')) return 'bonus-live'
+            if (
+                message.startsWith('奖励搜索完成') ||
+                message.startsWith('奖励搜索中止') ||
+                message.startsWith('加成搜索刷分 完成') ||
+                message.startsWith('加成搜索刷分 中止') ||
+                message.startsWith('必应搜索完成')
+            ) {
+                return 'bonus-summary'
+            }
+            return null
         case 'READ-TO-EARN':
             return (message.startsWith('文章后的积分变化') ||
                     message.startsWith('未获得积分，停止读文赚积分') ||
@@ -213,7 +259,11 @@ function applyLivePoints(state, entry) {
 
     let m
     if ((entry.title === 'SEARCH-BING' || entry.title === 'SEARCH-BONUS') && (m = msg.match(RE.searchStart))) {
-        return setBalance(target(), num(m[1]))
+        const acc = target()
+        if (acc?._searchLive) {
+            acc._searchLive[entry.title === 'SEARCH-BONUS' ? 'bonus' : 'search'] = 0
+        }
+        return setBalance(acc, num(m[1]))
     }
 
     if (entry.title === 'FLOW' && (m = msg.match(RE.flowCollected))) {
@@ -224,17 +274,41 @@ function applyLivePoints(state, entry) {
         const changed = acc.live.gained !== total || acc.live.balance !== balance
         acc.live.gained = total
         acc.live.balance = balance
+        if (acc._searchLive) {
+            acc._searchLive.search = 0
+            acc._searchLive.bonus = 0
+        }
         if (changed) touch(acc)
         return changed
     }
 
-    const source = pointEventSource(entry.title, msg)
-    if (!source) return false
+    const sourceTag = pointEventSource(entry.title, msg)
+    if (!sourceTag) return false
 
-    const gained = numericField(msg, 'pointsGained')
-    const balance = numericField(msg, 'currentBalance')
+    const gained = firstNumericField(msg, ['pointsGained', '获得积分'])
+    const balance = firstNumericField(msg, ['currentBalance', '当前余额', '现余额'])
     if (gained == null && balance == null) return false
-    return addGain(target(), gained ?? 0, balance, source)
+
+    if (sourceTag === 'search-live' || sourceTag === 'bonus-live') {
+        const source = sourceTag === 'search-live' ? 'search' : 'bonus'
+        const acc = target()
+        if (acc && gained > 0 && acc._searchLive) {
+            acc._searchLive[source] = (acc._searchLive[source] || 0) + gained
+        }
+        return addGain(acc, gained ?? 0, balance, source)
+    }
+
+    if (sourceTag === 'search-summary' || sourceTag === 'bonus-summary') {
+        const source = sourceTag === 'search-summary' ? 'search' : 'bonus'
+        const acc = target()
+        if (!acc) return false
+        const already = acc._searchLive?.[source] ?? 0
+        const delta = gained != null ? Math.max(0, gained - already) : 0
+        if (acc._searchLive) acc._searchLive[source] = 0
+        return addGain(acc, delta, balance, source)
+    }
+
+    return addGain(target(), gained ?? 0, balance, sourceTag)
 }
 
 function applyEdgeBrowsing(state, entry) {
@@ -399,8 +473,12 @@ export function applyLogToRunState(state, entry) {
                     acc.locale = m[3] || null
                     acc.cachedRegion = m[4] || null
                 }
-                state.currentEmail = m[1]
-                if (entry.user) state.userToEmail[entry.user] = m[1] // map localpart -> full email
+                state.currentEmail = acc ? acc.email : m[1]
+                if (entry.user) {
+                    const mappedEmail = acc ? acc.email : m[1]
+                    state.userToEmail[entry.user] = mappedEmail // map localpart -> full email
+                    state.userToEmail[String(entry.user).toLowerCase()] = mappedEmail
+                }
                 state.pendingDelay = null
                 return 'account-start'
             }
@@ -425,7 +503,7 @@ export function applyLogToRunState(state, entry) {
                     acc.earnable = { mobile: Number(m[1]), browser: Number(m[2]), app: Number(m[3]) }
                     acc.locale ??= m[5]
                 }
-                state.currentEmail = email
+                state.currentEmail = acc ? acc.email : email
             }
             break
 
@@ -477,6 +555,44 @@ export function applyLogToRunState(state, entry) {
             }
             break
 
+        case 'ACCOUNT-SKIP':
+            if ((m = msg.match(RE.accountSkip))) {
+                const acc = ensureAccount(state, m[1])
+                if (acc) {
+                    acc.skipped = true
+                    acc.success = false
+                    acc.error = msg
+                }
+                return 'account-skip'
+            }
+            break
+
+        case 'ACCOUNT-PARTIAL':
+            if ((m = msg.match(RE.accountPartial))) {
+                const acc = ensureAccount(state, m[1])
+                if (acc) {
+                    const gained = firstNumericField(msg, ['获得积分', 'pointsGained'])
+                    const initial = firstNumericField(msg, ['原余额', 'previousBalance'])
+                    const final = firstNumericField(msg, ['现余额', '当前余额', 'currentBalance'])
+                    if (initial != null && acc.initialPoints == null) acc.initialPoints = initial
+                    if (gained != null) {
+                        acc.collectedPoints = gained
+                        acc.live.gained = gained
+                    }
+                    if (final != null) {
+                        acc.finalPoints = final
+                        acc.live.balance = final
+                    }
+                    acc.partial = true
+                    acc.success = false
+                    const at = eventTime(entry)
+                    acc.live.lastUpdateTs = at
+                    state.lastPointUpdateAt = at
+                }
+                return 'account-partial'
+            }
+            break
+
         case 'ACCOUNT-ERROR':
             if ((m = msg.match(RE.accountError))) {
                 const acc = ensureAccount(state, m[1])
@@ -519,7 +635,8 @@ export function summarizeRunState(state) {
     const accounts = state.order.map(email => state.accounts[email])
     const collected = state.totals?.collected ?? accounts.reduce((sum, a) => sum + accountCollected(a), 0)
 
-    const current = state.currentEmail ? state.accounts[state.currentEmail] : null
+    const currentKey = findAccountKey(state, state.currentEmail)
+    const current = currentKey ? state.accounts[currentKey] : null
     return {
         version: state.version,
         clusters: state.clusters,

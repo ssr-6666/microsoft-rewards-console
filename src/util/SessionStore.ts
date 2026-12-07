@@ -57,12 +57,12 @@ function getDb(sessionPath: string): DatabaseSync {
         fs.chmodSync(dbPath, 0o600)
     } catch {}
 
-    db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA busy_timeout = 5000')
+    db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec(`
         CREATE TABLE IF NOT EXISTS sessions (
-            email         TEXT NOT NULL,
+            email         TEXT NOT NULL COLLATE NOCASE,
             platform      TEXT NOT NULL,
             storage_state TEXT,
             fingerprint   TEXT,
@@ -81,6 +81,30 @@ function getDb(sessionPath: string): DatabaseSync {
     return db
 }
 
+function parseJsonSafe<T>(raw: string | null): T | null {
+    if (!raw) return null
+    try {
+        return JSON.parse(raw) as T
+    } catch {
+        return null
+    }
+}
+
+function parseStorageStateSafe(raw: string | null): StorageState | null {
+    const parsed = parseJsonSafe<StorageState>(raw)
+    if (!parsed || !Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) {
+        return null
+    }
+    return parsed
+}
+
+function resolveExistingSessionEmail(database: DatabaseSync, email: string, platform: 'mobile' | 'desktop'): string {
+    const existing = database
+        .prepare('SELECT email FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ?')
+        .get(email, platform) as { email?: string } | undefined
+    return existing?.email || email
+}
+
 export function loadSession(
     sessionPath: string,
     email: string,
@@ -88,9 +112,10 @@ export function loadSession(
     maxAgeMs?: number
 ): LoadedSession | null {
     const database = getDb(sessionPath)
+    const platform = platformOf(isMobile)
     const row = database
-        .prepare('SELECT storage_state, fingerprint, updated_at FROM sessions WHERE email = ? AND platform = ?')
-        .get(email, platformOf(isMobile)) as SessionRow | undefined
+        .prepare('SELECT storage_state, fingerprint, updated_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ?')
+        .get(email, platform) as SessionRow | undefined
 
     if (!row) return null
 
@@ -98,18 +123,20 @@ export function loadSession(
         return null
     }
 
-    const storedState = row.storage_state ? (JSON.parse(row.storage_state) as StorageState) : null
+    const storedState = parseStorageStateSafe(row.storage_state)
     const sanitized = storedState ? removeExpiredCookies(storedState) : { storageState: null, expiredCookiesRemoved: 0 }
 
     if (sanitized.expiredCookiesRemoved) {
-        database
-            .prepare('UPDATE sessions SET storage_state = ? WHERE email = ? AND platform = ?')
-            .run(JSON.stringify(sanitized.storageState), email, platformOf(isMobile))
+        try {
+            database
+                .prepare('UPDATE sessions SET storage_state = ? WHERE LOWER(email) = LOWER(?) AND platform = ?')
+                .run(JSON.stringify(sanitized.storageState), email, platform)
+        } catch {}
     }
 
     return {
         storageState: sanitized.storageState,
-        fingerprint: row.fingerprint ? (JSON.parse(row.fingerprint) as BrowserFingerprintWithHeaders) : null,
+        fingerprint: parseJsonSafe<BrowserFingerprintWithHeaders>(row.fingerprint),
         updatedAt: row.updated_at,
         expiredCookiesRemoved: sanitized.expiredCookiesRemoved
     }
@@ -122,15 +149,18 @@ export function saveStorageState(
     storageState: StorageState
 ): void {
     const sanitized = removeExpiredCookies(storageState).storageState
+    const database = getDb(sessionPath)
+    const platform = platformOf(isMobile)
+    const targetEmail = resolveExistingSessionEmail(database, email, platform)
 
-    getDb(sessionPath)
+    database
         .prepare(
             `INSERT INTO sessions (email, platform, storage_state, updated_at)
              VALUES (?, ?, ?, ?)
              ON CONFLICT(email, platform)
              DO UPDATE SET storage_state = excluded.storage_state, updated_at = excluded.updated_at`
         )
-        .run(email, platformOf(isMobile), JSON.stringify(sanitized), Date.now())
+        .run(targetEmail, platform, JSON.stringify(sanitized), Date.now())
 }
 
 export function saveFingerprint(
@@ -139,19 +169,23 @@ export function saveFingerprint(
     isMobile: boolean,
     fingerprint: BrowserFingerprintWithHeaders
 ): void {
-    getDb(sessionPath)
+    const database = getDb(sessionPath)
+    const platform = platformOf(isMobile)
+    const targetEmail = resolveExistingSessionEmail(database, email, platform)
+
+    database
         .prepare(
             `INSERT INTO sessions (email, platform, fingerprint, updated_at)
              VALUES (?, ?, ?, ?)
              ON CONFLICT(email, platform)
              DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = excluded.updated_at`
         )
-        .run(email, platformOf(isMobile), JSON.stringify(fingerprint), Date.now())
+        .run(targetEmail, platform, JSON.stringify(fingerprint), Date.now())
 }
 
 export function loadResolvedRegion(sessionPath: string, email: string): string | undefined {
     const row = getDb(sessionPath)
-        .prepare('SELECT resolved_region FROM account_metadata WHERE email = ?')
+        .prepare('SELECT resolved_region FROM account_metadata WHERE LOWER(email) = LOWER(?)')
         .get(email) as { resolved_region?: string | null } | undefined
 
     return row?.resolved_region ?? undefined
@@ -162,14 +196,20 @@ export function saveResolvedRegion(sessionPath: string, email: string, region: s
         throw new Error(`Invalid resolved account region: ${region}`)
     }
 
-    getDb(sessionPath)
+    const database = getDb(sessionPath)
+    const existing = database
+        .prepare('SELECT email FROM account_metadata WHERE LOWER(email) = LOWER(?)')
+        .get(email) as { email?: string } | undefined
+    const targetEmail = existing?.email || email
+
+    database
         .prepare(
             `INSERT INTO account_metadata (email, resolved_region, updated_at)
              VALUES (?, ?, ?)
              ON CONFLICT(email)
              DO UPDATE SET resolved_region = excluded.resolved_region, updated_at = excluded.updated_at`
         )
-        .run(email, region, Date.now())
+        .run(targetEmail, region, Date.now())
 }
 
 export function closeSessionStore(): void {

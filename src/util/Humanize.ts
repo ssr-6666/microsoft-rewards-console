@@ -6,8 +6,11 @@ import type { HumanizeConfig, QuietHoursRule } from '../interface/Config'
 import { getProjectRoot } from './ConfigSync'
 
 const DAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const
+const DAY_ABBRS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const
 
-const STATE_FILE = path.join(getProjectRoot(), 'logs', 'last-success.txt')
+function stateFilePath(): string {
+    return path.join(getProjectRoot(), 'logs', 'last-success.txt')
+}
 
 let bot: MicrosoftRewardsBot | null = null
 
@@ -36,16 +39,20 @@ export function shouldSkipRunToday(): boolean {
     if (!enabled() || !humanizeConfig()?.skipWhenCompletedToday) return false
 
     try {
-        return fs.readFileSync(STATE_FILE, 'utf8').trim() === todayKey()
+        return fs.readFileSync(stateFilePath(), 'utf8').trim() === todayKey()
     } catch {
         return false
     }
 }
 
 export function markRunSucceeded(): void {
+    if (process.env.MRS_SUBSET_RUN === '1') {
+        return
+    }
     try {
-        fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true })
-        fs.writeFileSync(STATE_FILE, todayKey())
+        const file = stateFilePath()
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, todayKey())
     } catch {
         // 状态文件写入失败不影响主流程
     }
@@ -62,34 +69,42 @@ function parseHHMM(value: string): number | null {
     return hours * 60 + minutes
 }
 
-function ruleAppliesToday(rule: QuietHoursRule, dayKey: string): boolean {
+function ruleAppliesOnDay(rule: QuietHoursRule, dayIndex: number): boolean {
+    const full = DAY_KEYS[dayIndex]
+    const abbr = DAY_ABBRS[dayIndex]
+    if (!full || !abbr) return false
     return (rule.days ?? []).some(day => {
         const normalized = String(day).trim().toLowerCase()
-        return normalized !== '' && dayKey.startsWith(normalized)
+        return normalized === full || normalized === abbr
     })
 }
 
-function quietWaitMs(): number {
+export function quietWaitMs(now: Date = new Date()): number {
     const rules = enabled() ? humanizeConfig()?.quietHours : undefined
     if (!rules?.length) return 0
 
-    const now = new Date()
-    const dayKey = DAY_KEYS[now.getDay()] ?? ''
+    const todayIndex = now.getDay()
+    const yesterdayIndex = (todayIndex + 6) % 7
     const nowMinutes = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60
 
     let best = Number.POSITIVE_INFINITY
 
     for (const rule of rules) {
-        if (!ruleAppliesToday(rule, dayKey)) continue
         const start = parseHHMM(rule.start)
         const end = parseHHMM(rule.end)
         if (start === null || end === null || start === end) continue
 
         let wait = -1
         if (start < end) {
-            if (nowMinutes >= start && nowMinutes < end) wait = end - nowMinutes
-        } else if (nowMinutes >= start || nowMinutes < end) {
-            wait = nowMinutes >= start ? 1440 - nowMinutes + end : end - nowMinutes
+            if (ruleAppliesOnDay(rule, todayIndex) && nowMinutes >= start && nowMinutes < end) {
+                wait = end - nowMinutes
+            }
+        } else {
+            if (nowMinutes >= start && ruleAppliesOnDay(rule, todayIndex)) {
+                wait = 1440 - nowMinutes + end
+            } else if (nowMinutes < end && ruleAppliesOnDay(rule, yesterdayIndex)) {
+                wait = end - nowMinutes
+            }
         }
 
         if (wait > 0) best = Math.min(best, wait)

@@ -265,7 +265,9 @@ function saveManualSession(dbPath, email, platform, storageState, fingerprint, p
     try {
         ensureSessionSchema(db)
         saveSessionRow(db, email, platform, storageState, fingerprint, persistFingerprint)
-        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        try {
+            db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        } catch {}
     } finally {
         closeSessionDb(db)
     }
@@ -307,15 +309,18 @@ async function runPlatform({ account, config, dbPath, platform, fresh }) {
     const sandboxArgs =
         process.platform === 'linux' && runningAsRoot ? ['--no-sandbox', '--disable-setuid-sandbox'] : []
     const ignoreCertificateErrors = Boolean(proxy && config.proxy?.ignoreCertificateErrors)
+    if (ignoreCertificateErrors) {
+        log(
+            'WARN',
+            'proxy.ignoreCertificateErrors=true is enabled: TLS certificate verification is disabled for this login context (MITM risk).'
+        )
+    }
     const globalTimeout = resolveGlobalTimeoutMs(config.globalTimeout)
-    const certArgs = ignoreCertificateErrors
-        ? ['--ignore-certificate-errors', '--ignore-certificate-errors-spki-list', '--ignore-ssl-errors']
-        : []
 
     const browser = await chromium.launch({
         headless: false,
         ...(proxy ? { proxy } : {}),
-        args: [...BROWSER_ARGS, ...sandboxArgs, ...certArgs]
+        args: [...BROWSER_ARGS, ...sandboxArgs]
     })
 
     let interrupted = false

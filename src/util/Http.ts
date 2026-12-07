@@ -87,6 +87,48 @@ function toInit(config: HttpRequestConfig): { url: string; init: ImpitRequestIni
     return { url, init }
 }
 
+export function redactUrlSecrets(text: string): string {
+    return text
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1***:***@')
+        .replace(/([?&](?:appkey|token|sendkey|bot|bot_token|access_token|secret|password)=)([^&#\s"']+)/gi, '$1***')
+        .replace(/(\/bot)([^/\s?#"']+)(?=\/|$|\?)/gi, '$1***')
+        .replace(/((?:https?:\/\/)?sctapi\.ft07\.com\/)([^./\s?"']+)(\.send)/gi, '$1***$3')
+}
+
+function sanitizeHttpConfigForResponse(config: HttpRequestConfig): HttpRequestConfig {
+    const safeHeaders = config.headers ? { ...config.headers } : undefined
+    if (safeHeaders) {
+        for (const key of Object.keys(safeHeaders)) {
+            if (key.toLowerCase() === 'authorization' || key.toLowerCase() === 'cookie') {
+                safeHeaders[key] = '***'
+            }
+        }
+    }
+    return {
+        ...config,
+        ...(config.url ? { url: redactUrlSecrets(config.url) } : {}),
+        ...(safeHeaders ? { headers: safeHeaders } : {})
+    }
+}
+
+function sanitizeErrorForThrow(error: unknown): Error {
+    if (error instanceof Error) {
+        const sanitizedMessage = redactUrlSecrets(error.message)
+        if (sanitizedMessage !== error.message) {
+            try {
+                error.message = sanitizedMessage
+            } catch {
+                const cloned = new Error(sanitizedMessage) as Error & { status?: number; response?: unknown }
+                cloned.status = (error as { status?: number }).status
+                cloned.response = (error as { response?: unknown }).response
+                return cloned
+            }
+        }
+        return error
+    }
+    return new Error(redactUrlSecrets(String(error)))
+}
+
 async function toResponse<T>(res: ImpitResponse, config: HttpRequestConfig): Promise<HttpResponse<T>> {
     const text = await res.text()
 
@@ -113,7 +155,7 @@ async function toResponse<T>(res: ImpitResponse, config: HttpRequestConfig): Pro
         status: res.status,
         statusText: res.statusText,
         headers,
-        config
+        config: sanitizeHttpConfigForResponse(config)
     }
 }
 
@@ -141,7 +183,9 @@ async function send<T>(
 
             if (out.status >= 200 && out.status < 300) return out
 
-            const error = new Error(`Request failed with status code ${out.status}`) as Error & {
+            const error = new Error(
+                `Request failed with status code ${out.status} (${redactUrlSecrets(url)})`
+            ) as Error & {
                 response?: HttpResponse<T>
                 status?: number
             }
@@ -158,7 +202,7 @@ async function send<T>(
                 status !== 425 &&
                 status !== 429
 
-            if (permanentClientError || attempt >= maxRetries) throw error
+            if (permanentClientError || attempt >= maxRetries) throw sanitizeErrorForThrow(error)
 
             await backoff(attempt + 1)
         }

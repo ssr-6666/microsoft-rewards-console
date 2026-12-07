@@ -59,7 +59,10 @@ export function loadClawBotAuth(customPath?: string): ClawBotAuth | null {
 
 export function saveClawBotAuth(auth: ClawBotAuth, customPath?: string): void {
     const file = resolveClawBotAuthFile(customPath)
-    fs.writeFileSync(file, JSON.stringify(auth, null, 4))
+    fs.writeFileSync(file, JSON.stringify(auth, null, 4), { mode: 0o600 })
+    try {
+        fs.chmodSync(file, 0o600)
+    } catch {}
 }
 
 export function clearClawBotAuth(customPath?: string): void {
@@ -193,21 +196,69 @@ async function fetchQrCode(pollBaseUrl: string, localTokenList: string[]): Promi
     })
 }
 
-function readVerifyCodeFromStdin(prompt: string): Promise<string> {
+const ALLOWED_REDIRECT_HOST_RE = /^[a-z0-9.-]+\.(?:weixin\.qq\.com|qq\.com)$/i
+
+export function isAllowedClawBotRedirectHost(host: string): boolean {
+    const trimmed = String(host || '').trim()
+    if (!trimmed || trimmed.startsWith('.') || trimmed.endsWith('.') || trimmed.includes('..')) {
+        return false
+    }
+    if (!ALLOWED_REDIRECT_HOST_RE.test(trimmed)) {
+        return false
+    }
+    try {
+        const parsed = new URL(`https://${trimmed}`)
+        return (
+            parsed.hostname.toLowerCase() === trimmed.toLowerCase() &&
+            !parsed.port &&
+            !parsed.username &&
+            !parsed.password
+        )
+    } catch {
+        return false
+    }
+}
+
+export function readVerifyCodeFromStdin(prompt: string, timeoutMs = DEFAULT_LOGIN_TIMEOUT_MS): Promise<string | null> {
+    if (!process.stdin.isTTY || timeoutMs <= 0) {
+        return Promise.resolve(null)
+    }
+
     process.stdout.write(prompt)
     return new Promise(resolve => {
         let input = ''
-        const onData = (chunk: Buffer) => {
+        let settled = false
+
+        const cleanup = (result: string | null) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            process.stdin.removeListener('data', onData)
+            process.stdin.removeListener('end', onEnd)
+            process.stdin.removeListener('close', onEnd)
+            try {
+                process.stdin.pause()
+            } catch {}
+            resolve(result)
+        }
+
+        const onData = (chunk: Buffer | string) => {
             input += chunk.toString()
             if (input.includes('\n')) {
-                process.stdin.removeListener('data', onData)
-                process.stdin.pause()
-                resolve(input.trim())
+                cleanup(input.trim() || null)
             }
         }
+
+        const onEnd = () => {
+            cleanup(input.trim() || null)
+        }
+
+        const timer = setTimeout(() => cleanup(null), timeoutMs)
         process.stdin.resume()
         process.stdin.setEncoding('utf-8')
         process.stdin.on('data', onData)
+        process.stdin.on('end', onEnd)
+        process.stdin.on('close', onEnd)
     })
 }
 
@@ -275,8 +326,19 @@ export async function loginClawBotInteractive(customAuthPath?: string, timeoutMs
                 }
                 break
             case 'need_verifycode': {
+                if (!process.stdin.isTTY) {
+                    return {
+                        ok: false,
+                        message: 'ClawBot 登录需要输入配对验证码，但当前为非交互式后台模式，已中止扫码等待'
+                    }
+                }
+                const remainingMs = deadline - Date.now()
                 const prompt = pendingVerifyCode ? '❌ 数字不匹配，请重新输入手机微信显示的数字：' : '请输入手机微信上显示的数字以继续：'
-                pendingVerifyCode = await readVerifyCodeFromStdin(prompt)
+                const verifyCode = await readVerifyCodeFromStdin(prompt, remainingMs)
+                if (!verifyCode) {
+                    return { ok: false, message: '未获取到配对验证码或等待超时，ClawBot 登录已中止' }
+                }
+                pendingVerifyCode = verifyCode
                 continue
             }
             case 'expired':
@@ -299,8 +361,15 @@ export async function loginClawBotInteractive(customAuthPath?: string, timeoutMs
             }
             case 'scaned_but_redirect':
                 if (status.redirect_host) {
-                    pollBaseUrl = `https://${status.redirect_host}`
-                    log(`服务节点切换: ${status.redirect_host}`)
+                    if (!isAllowedClawBotRedirectHost(status.redirect_host)) {
+                        return {
+                            ok: false,
+                            message: `拒绝非法的 ClawBot 重定向主机: ${status.redirect_host}`
+                        }
+                    }
+                    const safeHost = status.redirect_host.trim()
+                    pollBaseUrl = `https://${safeHost}`
+                    log(`服务节点切换: ${safeHost}`)
                 }
                 break
             case 'binded_redirect':

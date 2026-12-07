@@ -91,7 +91,13 @@ function New-AppIcon([string]$Path) {
 
 New-AppIcon -Path $IconPath
 
-$csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path $csc)) {
+    $csc32 = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    if (Test-Path $csc32) {
+        $csc = $csc32
+    }
+}
 if (-not (Test-Path $csc)) {
     throw "C# compiler not found: $csc"
 }

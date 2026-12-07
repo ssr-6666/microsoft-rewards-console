@@ -9,6 +9,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 export const ACCOUNT_FIELDS = [
   'EMAIL',
@@ -52,7 +53,10 @@ function unquote(value) {
   if (value.length >= 2) {
     const first = value[0]
     const last = value[value.length - 1]
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+    if (first === '"' && last === '"') {
+      return value.slice(1, -1).replace(/\\(["\\])/g, '$1')
+    }
+    if (first === "'" && last === "'") {
       return value.slice(1, -1)
     }
   }
@@ -120,22 +124,42 @@ function nextFreeSlot(lines) {
 
 function writeAtomic(envPath, lines) {
   const dir = path.dirname(envPath)
-  const tmp = path.join(dir, `.env.tmp-${process.pid}`)
+  const tmp = path.join(dir, `.env.tmp-${process.pid}-${randomUUID()}`)
   const bak = path.join(dir, '.env.bak')
 
   if (fs.existsSync(envPath)) {
     fs.copyFileSync(envPath, bak)
   }
-  fs.writeFileSync(tmp, lines.join('\n'))
-  fs.renameSync(tmp, envPath)
+  try {
+    fs.writeFileSync(tmp, lines.join('\n'))
+    fs.renameSync(tmp, envPath)
+  } catch (error) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+    } catch {}
+    throw error
+  }
 }
 
 function formatValue(value) {
   const str = String(value ?? '')
+  if (/[\r\n\0]/.test(str)) {
+    throw Object.assign(new Error('字段值包含非法控制字符'), { code: 'BAD_REQUEST' })
+  }
   if (str === '') return ''
-  // Quote values that would otherwise break parsing
-  if (/[\s#'"]/.test(str)) return `"${str.replace(/"/g, '\\"')}"`
+  // Quote values that would otherwise break parsing and escape backslashes/quotes
+  if (/[\s#'"\\]/.test(str)) {
+    return `"${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  }
   return str
+}
+
+function assertValidSlot(slot) {
+  const target = String(slot)
+  if (!/^[1-9]\d*$/.test(target)) {
+    throw Object.assign(new Error('账号槽位编号无效'), { code: 'BAD_REQUEST' })
+  }
+  return target
 }
 
 /**
@@ -144,7 +168,7 @@ function formatValue(value) {
  */
 export function upsertAccount(envPath, slot, fields) {
   const lines = readEnvLines(envPath)
-  const target = slot != null && slot !== '' ? String(slot) : String(nextFreeSlot(lines))
+  const target = slot != null && slot !== '' ? assertValidSlot(slot) : String(nextFreeSlot(lines))
 
   const wanted = new Map()
   const setField = (field, value) => {
@@ -160,8 +184,14 @@ export function upsertAccount(envPath, slot, fields) {
   setField('LANG_CODE', fields.langCode)
   setField('PROXY_URL', fields.proxyUrl)
   setField('PROXY_PORT', fields.proxyPort)
-  setField('PROXY_USERNAME', fields.proxyUsername)
-  if (fields.proxyPassword) setField('PROXY_PASSWORD', fields.proxyPassword)
+  if (fields.proxyUsername !== undefined && fields.proxyUsername !== null) {
+    setField('PROXY_USERNAME', fields.proxyUsername)
+  }
+  if (fields.proxyPassword !== undefined && fields.proxyPassword !== null) {
+    if (fields.proxyPassword === '' || String(fields.proxyPassword).length > 0) {
+      setField('PROXY_PASSWORD', fields.proxyPassword)
+    }
+  }
   if (fields.proxyHttp !== undefined) setField('PROXY_HTTP', fields.proxyHttp ? 'true' : 'false')
   if (fields.saveFingerprintMobile !== undefined) {
     setField('SAVE_FINGERPRINT_MOBILE', fields.saveFingerprintMobile ? 'true' : 'false')
@@ -190,7 +220,11 @@ export function upsertAccount(envPath, slot, fields) {
     touched.add(parsed.field)
   }
 
-  const missing = [...wanted.keys()].filter((f) => !touched.has(f))
+  const missing = [...wanted.keys()].filter((f) => {
+    if (touched.has(f)) return false
+    if ((f === 'PROXY_USERNAME' || f === 'PROXY_PASSWORD') && wanted.get(f) === '') return false
+    return true
+  })
   if (missing.length) {
     // Drop a trailing blank line so the block stays tidy
     while (out.length && out[out.length - 1].trim() === '') out.pop()
@@ -199,13 +233,15 @@ export function upsertAccount(envPath, slot, fields) {
     }
   }
 
+  if (!touched.size && !missing.length) return { slot: Number(target), changed: false }
+
   writeAtomic(envPath, out)
   return { slot: Number(target), changed: true, added: missing }
 }
 
 /** Remove every variable belonging to one slot. */
 export function deleteAccount(envPath, slot) {
-  const target = String(slot)
+  const target = assertValidSlot(slot)
   const lines = readEnvLines(envPath)
   const out = lines.filter((line) => {
     const parsed = parseLine(line)

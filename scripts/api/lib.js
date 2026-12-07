@@ -69,6 +69,17 @@ export function getProjectRoot(startDir) {
     throw new Error('Could not locate project root (package.json not found).')
 }
 
+const BLOCKED_ENV_KEYS = new Set([
+    'NODE_OPTIONS',
+    'NODE_PATH',
+    'LD_PRELOAD',
+    'DYLD_INSERT_LIBRARIES',
+    'ELECTRON_RUN_AS_NODE'
+])
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const REDACTED_SECRET = '***REDACTED***'
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
 export function loadEnvFile(projectRoot) {
     const candidates = [
         path.resolve(process.cwd(), '.env'),
@@ -85,10 +96,14 @@ export function loadEnvFile(projectRoot) {
         const eq = trimmed.indexOf('=')
         if (eq === -1) continue
         const key = trimmed.slice(0, eq).trim()
+        if (!ENV_KEY_RE.test(key) || BLOCKED_ENV_KEYS.has(key.toUpperCase()) || UNSAFE_OBJECT_KEYS.has(key)) {
+            continue
+        }
         let value = trimmed.slice(eq + 1).trim()
         if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
             value = value.slice(1, -1)
         }
+        if (value.includes('\0')) continue
         if (process.env[key] === undefined) process.env[key] = value
     }
     return envFile
@@ -115,7 +130,7 @@ export function loadConfigSafe(projectRoot) {
 export function redactSecrets(config) {
     if (!config || typeof config !== 'object') return config
     const clone = structuredClone(config)
-    const mask = '***REDACTED***'
+    const mask = REDACTED_SECRET
     const wh = clone.webhook
     if (wh && typeof wh === 'object') {
         if (wh.discord?.url) wh.discord.url = mask
@@ -123,6 +138,30 @@ export function redactSecrets(config) {
         if (wh.ntfy?.token) wh.ntfy.token = mask
         if (wh.telegram?.botToken) wh.telegram.botToken = mask
         if (wh.telegram?.chatId) wh.telegram.chatId = mask
+        if (wh.pushplus?.token) wh.pushplus.token = mask
+        if (wh.serverchan?.sendKey) wh.serverchan.sendKey = mask
+    }
+    if (clone.searchSettings?.chinaApi?.appkey) {
+        clone.searchSettings.chinaApi.appkey = mask
     }
     return clone
+}
+
+export function stripRedactedSecrets(patch, depth = 0) {
+    if (depth > 16) {
+        throw Object.assign(new Error('配置嵌套层数超过最大限制'), { code: 'BAD_REQUEST' })
+    }
+    if (Array.isArray(patch)) {
+        return patch.map(item => stripRedactedSecrets(item, depth + 1))
+    }
+    if (!patch || typeof patch !== 'object') return patch
+    const out = {}
+    for (const [k, v] of Object.entries(patch)) {
+        if (UNSAFE_OBJECT_KEYS.has(k)) {
+            throw Object.assign(new Error(`Unsafe config key: ${k}`), { code: 'BAD_REQUEST' })
+        }
+        if (v === REDACTED_SECRET) continue
+        out[k] = v && typeof v === 'object' ? stripRedactedSecrets(v, depth + 1) : v
+    }
+    return out
 }

@@ -26,11 +26,22 @@ function getTelegramEmoji(level: LogLevel): string {
     }
 }
 
+const TELEGRAM_CONTENT_LIMIT = 3500
+
+export function escapeMarkdownV2CodeBlock(text: string): string {
+    return text.replace(/\\/g, '\\\\').replace(/`/g, '\\`')
+}
+
 export async function sendTelegram(config: WebhookTelegramConfig, content: string, level: LogLevel): Promise<void> {
     if (!config?.botToken || !config?.chatId) return
 
     const emoji = getTelegramEmoji(level)
-    const message = `${emoji}\n\`\`\`\n${content}\n\`\`\``
+    const clipped =
+        content.length <= TELEGRAM_CONTENT_LIMIT
+            ? content
+            : `${content.slice(0, TELEGRAM_CONTENT_LIMIT - 14)} …(truncated)`
+    const escapedContent = escapeMarkdownV2CodeBlock(clipped)
+    const message = `${emoji}\n\`\`\`\n${escapedContent}\n\`\`\``
 
     const url = `https://api.telegram.org/bot${config.botToken}/sendMessage`
 
@@ -51,9 +62,16 @@ export async function sendTelegram(config: WebhookTelegramConfig, content: strin
         try {
             await httpRequest(request)
         } catch (err) {
-            const status = (err as { response?: { status?: number } })?.response?.status
+            const status =
+                (err as { response?: { status?: number }; status?: number })?.response?.status ??
+                (err as { status?: number })?.status
 
-            if (status === 429 || status === 401 || status === 403) return
+            if (status === 429) return
+            if (status === 401 || status === 403) {
+                console.warn(`[Telegram] 推送鉴权失败（HTTP ${status}），请检查 botToken/chatId`)
+                return
+            }
+            console.warn(`[Telegram] 推送失败: ${err instanceof Error ? err.message : String(err)}`)
         }
     })
 }

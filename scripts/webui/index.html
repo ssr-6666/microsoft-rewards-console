@@ -569,6 +569,11 @@ async function api(url, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 403 && data?.code === 'SESSION_EXPIRED' && !window.__reloadingSession) {
+    window.__reloadingSession = true;
+    window.location.reload();
+    return new Promise(() => {});
+  }
   if (!res.ok) throw Object.assign(new Error(data.error || `请求失败 (${res.status})`), { data, status: res.status });
   return data;
 }
@@ -604,8 +609,8 @@ function formatProxyLabel(acc) {
 function renderRunScopeSelect(accounts) {
   const sel = document.getElementById('run-scope');
   const prev = sel.value || 'ALL';
-  const opts = [`<option value="ALL">全部账号（共 ${accounts.length} 个）</option>`]
-    .concat(accounts.map(a => `<option value="${a.slot}">仅运行 #${a.slot} ${escapeHtml(a.email)}</option>`));
+  const opts = [`<option value="ALL">全部账号（共 ${Number(accounts.length)} 个）</option>`]
+    .concat(accounts.map(a => `<option value="${Number(a.slot)}">仅运行 #${Number(a.slot)} ${escapeHtml(a.email)}</option>`));
   sel.innerHTML = opts.join('');
   if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   else sel.value = 'ALL';
@@ -637,7 +642,7 @@ function renderOverview() {
 
   const badgeState = document.getElementById('badge-state');
   badgeState.className = 'pill ' + (busy ? 'run' : 'ok');
-  badgeState.innerHTML = `<span class="dot"></span>${stateLabel}`;
+  badgeState.innerHTML = `<span class="dot"></span>${escapeHtml(stateLabel)}`;
   document.getElementById('stat-state').textContent = stateLabel;
   document.getElementById('stat-sub').textContent = logging
     ? `请在弹出的浏览器窗口完成 ${ov.login.email} 的登录`
@@ -701,27 +706,32 @@ function renderOverview() {
     runTbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">尚未配置任何账号，请切到「免密账号与会话」添加。</td></tr>';
   } else {
     runTbody.innerHTML = accounts.map(acc => {
-      const live = liveByEmail.get(acc.email.toLowerCase());
-      const gained = live?.collected ?? acc.completedInfo?.collected ?? 0;
-      const balance = live?.balance ?? acc.completedInfo?.balance ?? null;
-      const isCurrent = pts.running && pts.currentAccount && pts.currentAccount.toLowerCase() === acc.email.toLowerCase();
+      const slotNum = Number(acc.slot) || 0;
+      const live = liveByEmail.get(String(acc.email || '').toLowerCase());
+      const gainedNum = Number(live?.collected ?? acc.completedInfo?.collected ?? 0);
+      const gainedText = Number.isFinite(gainedNum) ? gainedNum : 0;
+      const balanceRaw = live?.balance ?? acc.completedInfo?.balance ?? null;
+      const balanceNum = balanceRaw != null ? Number(balanceRaw) : null;
+      const balanceText = balanceNum != null && Number.isFinite(balanceNum) ? String(balanceNum) : '—';
+      const isCurrent = pts.running && pts.currentAccount && pts.currentAccount.toLowerCase() === String(acc.email || '').toLowerCase();
       const statusPill = isCurrent
         ? '<span class="pill run">运行中…</span>'
         : acc.completedToday
           ? '<span class="pill ok">今日已完成</span>'
           : '<span class="pill warn">待运行</span>';
+      const safeEmailAttr = escapeHtml(acc.email);
       return `
         <tr>
-          <td><strong>#${acc.slot}</strong></td>
+          <td><strong>#${slotNum}</strong></td>
           <td>${escapeHtml(acc.email)}</td>
           <td>${escapeHtml(acc.expectedCountry || acc.geoLocale || 'CN')} · ${escapeHtml(formatProxyLabel(acc))}</td>
           <td>${statusPill}</td>
-          <td>+${gained}</td>
-          <td>${balance != null ? balance : '—'}</td>
+          <td>+${gainedText}</td>
+          <td>${escapeHtml(balanceText)}</td>
           <td>
             <div class="row" style="gap:6px">
-              <button class="btn sm success" ${busy ? 'disabled' : ''} onclick="startBot(false, ${acc.slot})">▶ 单跑</button>
-              <button class="btn sm" ${busy || !acc.completedToday ? 'disabled' : ''} onclick="resetToday('${encodeURIComponent(acc.email)}')">重置今日</button>
+              <button class="btn sm success" ${busy ? 'disabled' : ''} data-action="start-slot" data-slot="${slotNum}">▶ 单跑</button>
+              <button class="btn sm" ${busy || !acc.completedToday ? 'disabled' : ''} data-action="reset-today" data-email="${safeEmailAttr}">重置今日</button>
             </div>
           </td>
         </tr>
@@ -736,16 +746,20 @@ function renderOverview() {
   } else {
     const canDrag = !busy && accounts.length >= 2;
     accTbody.innerHTML = accounts.map(acc => {
+      const slotNum = Number(acc.slot) || 0;
       const ss = acc.sessionSummary || {};
+      const desktopCookies = Number(ss.desktopCookies ?? 0);
+      const mobileCookies = Number(ss.mobileCookies ?? 0);
       const sessHtml = ss.hasAnySession
-        ? `<span class="pill ok">桌 ${ss.desktopCookies} / 移 ${ss.mobileCookies}</span>`
+        ? `<span class="pill ok">桌 ${Number.isFinite(desktopCookies) ? desktopCookies : 0} / 移 ${Number.isFinite(mobileCookies) ? mobileCookies : 0}</span>`
         : '<span class="pill warn">未登录</span>';
       const isEditing = state.editingSlot === acc.slot;
+      const safeEmailAttr = escapeHtml(acc.email);
       return `
-        <tr class="draggable-row ${isEditing ? 'row-editing' : ''}" data-slot="${acc.slot}" draggable="${canDrag ? 'true' : 'false'}">
+        <tr class="draggable-row ${isEditing ? 'row-editing' : ''}" data-slot="${slotNum}" draggable="${canDrag ? 'true' : 'false'}">
           <td style="white-space:nowrap">
             <span class="drag-handle ${canDrag ? '' : 'disabled'}" title="${canDrag ? '按住上下拖动调整顺序' : (busy ? '任务运行中暂不可拖动' : '至少 2 个账号可拖动排序')}">⋮⋮</span>
-            <strong>#${acc.slot}</strong>
+            <strong>#${slotNum}</strong>
           </td>
           <td>${escapeHtml(acc.email)}</td>
           <td>${escapeHtml(acc.geoLocale || 'CN')} / ${escapeHtml(acc.langCode || 'zh-CN')}</td>
@@ -753,10 +767,10 @@ function renderOverview() {
           <td>${sessHtml}</td>
           <td>
             <div class="row" style="gap:6px">
-              <button class="btn sm" onclick="editAccount(${acc.slot})">编辑</button>
-              <button class="btn sm success" ${busy ? 'disabled' : ''} onclick="triggerAccountManualLogin('${encodeURIComponent(acc.email)}', 'both')">🔑 登录</button>
-              <button class="btn sm" onclick="checkSingleAccountIp(${acc.slot})">测 IP</button>
-              <button class="btn sm danger" ${busy ? 'disabled' : ''} onclick="openDeleteModal(${acc.slot}, '${encodeURIComponent(acc.email)}')">删除</button>
+              <button class="btn sm" data-action="edit-account" data-slot="${slotNum}">编辑</button>
+              <button class="btn sm success" ${busy ? 'disabled' : ''} data-action="login-account" data-email="${safeEmailAttr}">🔑 登录</button>
+              <button class="btn sm" data-action="check-ip" data-slot="${slotNum}">测 IP</button>
+              <button class="btn sm danger" ${busy ? 'disabled' : ''} data-action="delete-account" data-slot="${slotNum}" data-email="${safeEmailAttr}">删除</button>
             </div>
           </td>
         </tr>
@@ -770,16 +784,20 @@ function renderOverview() {
   if (!sessions.length) {
     tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">尚未保存任何免密会话。添加账号后点「🔑 登录」即可完成免密持久化。</td></tr>';
   } else {
-    tbody.innerHTML = sessions.map(s => `
+    tbody.innerHTML = sessions.map(s => {
+      const cookieNum = Number(s.cookieCount ?? 0);
+      const safeEmailAttr = escapeHtml(s.email);
+      return `
       <tr>
         <td>${escapeHtml(s.email)}</td>
         <td><span class="pill">${s.platform === 'mobile' ? '移动端' : '桌面端'}</span></td>
-        <td>${s.cookieCount ?? 0}</td>
+        <td>${Number.isFinite(cookieNum) ? cookieNum : 0}</td>
         <td>${s.hasFingerprint ? '是' : '否'}</td>
-        <td>${s.updatedAt ? new Date(s.updatedAt).toLocaleString('zh-CN') : '—'}</td>
-        <td><button class="btn sm danger" ${busy ? 'disabled' : ''} onclick="deleteSession('${encodeURIComponent(s.email)}')">清除该号会话</button></td>
+        <td>${escapeHtml(s.updatedAt ? new Date(s.updatedAt).toLocaleString('zh-CN') : '—')}</td>
+        <td><button class="btn sm danger" ${busy ? 'disabled' : ''} data-action="delete-session" data-email="${safeEmailAttr}">清除该号会话</button></td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   }
 
   // Tab 3: 任务配置
@@ -790,7 +808,7 @@ function renderOverview() {
       if (el) el.checked = Boolean(cfg.workers?.[key]);
     }
     document.getElementById('cfg-headless').checked = Boolean(cfg.headless);
-    document.getElementById('cfg-skip-today').checked = Boolean(cfg.humanize?.enabled && cfg.humanize?.skipWhenCompletedToday);
+    document.getElementById('cfg-skip-today').checked = Boolean(cfg.humanize?.enabled !== false && cfg.humanize?.skipWhenCompletedToday);
     document.getElementById('cfg-stop-bot').checked = !cfg.contintueOnBotWarning;
     document.getElementById('cfg-debug').checked = Boolean(cfg.debugLogs);
     const sd = cfg.searchSettings?.searchDelay || {};
@@ -822,7 +840,7 @@ function renderOverview() {
     taskEl.className = 'alert info';
     taskEl.innerHTML = `<strong>已注册开机定时任务：</strong>状态 <code>${escapeHtml(task.state || 'Ready')}</code> ｜ 延迟 <code>${escapeHtml(task.delay || 'PT3M')}</code>` +
       (task.disallowOnBatteries ? ' ｜ <strong>仅插电运行</strong>' : '') +
-      (task.lastRunTime ? `<br>上次触发：${escapeHtml(task.lastRunTime)}（退出码 ${task.lastTaskResult}）` : '<br>尚未触发过，将在下次插电开机登录时自动执行。');
+      (task.lastRunTime ? `<br>上次触发：${escapeHtml(task.lastRunTime)}（退出码 ${escapeHtml(task.lastTaskResult ?? '—')}）` : '<br>尚未触发过，将在下次插电开机登录时自动执行。');
   } else {
     taskEl.className = 'alert warn';
     taskEl.innerHTML = '<strong>尚未注册 Windows 开机定时任务。</strong>请先确认账号运行无误后，点击下方绿色按钮一键注册。';
@@ -959,10 +977,11 @@ function editAccount(slot) {
   document.getElementById('account-form-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-function openDeleteModal(slot, encodedEmail) {
-  const email = decodeURIComponent(encodedEmail);
-  state.pendingDeleteAccount = { slot, email };
-  document.getElementById('delete-modal-text').innerHTML = `确定要从 <code>.env</code> 中删除账号 <strong>#${slot} ${escapeHtml(email)}</strong> 吗？`;
+function openDeleteModal(slot, email) {
+  const slotNum = Number(slot) || 0;
+  const emailStr = String(email || '');
+  state.pendingDeleteAccount = { slot: slotNum, email: emailStr };
+  document.getElementById('delete-modal-text').innerHTML = `确定要从 <code>.env</code> 中删除账号 <strong>#${slotNum} ${escapeHtml(emailStr)}</strong> 吗？`;
   document.getElementById('delete-modal-session').checked = false;
   document.getElementById('delete-modal').classList.add('show');
 }
@@ -1014,7 +1033,7 @@ async function refreshIp(showToast = false) {
         ? `全部出口匹配 (${info.countryCode})`
         : `出口匹配 ${okCount}/${list.length}`;
       document.getElementById('ip-detail-box').innerHTML = list.map(item =>
-        `#${item.slot} <strong>${escapeHtml(item.email)}</strong>：期望 <strong>${escapeHtml(item.expectedCountry)}</strong> ｜ 实测 ${item.ok ? `<strong>${escapeHtml(item.countryCode)}</strong> (${escapeHtml(item.ip)} · ${item.usedProxy ? '代理' : '直连'})` : '探测失败'} → <span style="color:${item.matched ? '#16a34a' : '#dc2626'};font-weight:600">${item.matched ? '放行' : '将跳过'}</span>`
+        `#${Number(item.slot) || 0} <strong>${escapeHtml(item.email)}</strong>：期望 <strong>${escapeHtml(item.expectedCountry)}</strong> ｜ 实测 ${item.ok ? `<strong>${escapeHtml(item.countryCode)}</strong> (${escapeHtml(item.ip)} · ${item.usedProxy ? '代理' : '直连'})` : '探测失败'} → <span style="color:${item.matched ? '#16a34a' : '#dc2626'};font-weight:600">${item.matched ? '放行' : '将跳过'}</span>`
       ).join('<br>');
     } else {
       badge.className = 'pill ' + (info.matched ? 'ok' : 'danger');
@@ -1080,14 +1099,14 @@ async function triggerFormManualLogin(platform) {
   if (!email) return toast('请先输入邮箱');
   const saved = await saveAccount();
   if (!saved) return;
-  await triggerAccountManualLogin(encodeURIComponent(email), platform);
+  await triggerAccountManualLogin(email, platform);
 }
 
-async function triggerAccountManualLogin(encodedEmail, platform) {
-  const email = decodeURIComponent(encodedEmail);
+async function triggerAccountManualLogin(email, platform) {
+  const targetEmail = String(email || '').trim();
   try {
-    await api('/api/manual-login', { method: 'POST', body: { email, platform } });
-    toast(`已为 ${email} 打开登录浏览器窗口，请在窗口完成登录！`);
+    await api('/api/manual-login', { method: 'POST', body: { email: targetEmail, platform } });
+    toast(`已为 ${targetEmail} 打开登录浏览器窗口，请在窗口完成登录！`);
     document.querySelector('[data-tab="run"]').click();
     await loadOverview();
   } catch (err) {
@@ -1095,10 +1114,11 @@ async function triggerAccountManualLogin(encodedEmail, platform) {
   }
 }
 
-async function deleteSession(encodedEmail) {
+async function deleteSession(email) {
+  const targetEmail = String(email || '').trim();
   if (!confirm('确定清除该账号本地保存的登录会话吗？清除后需要重新手动登录一次。')) return;
   try {
-    await api('/api/sessions/' + encodedEmail, { method: 'DELETE' });
+    await api('/api/sessions/' + encodeURIComponent(targetEmail), { method: 'DELETE' });
     toast('已清除本地会话');
     await loadOverview();
   } catch (err) {
@@ -1145,7 +1165,7 @@ async function saveConfig() {
     debugLogs: document.getElementById('cfg-debug').checked,
     contintueOnBotWarning: !document.getElementById('cfg-stop-bot').checked,
     workers,
-    humanize: { enabled: skipToday, skipWhenCompletedToday: skipToday }
+    humanize: skipToday ? { enabled: true, skipWhenCompletedToday: true } : { skipWhenCompletedToday: false }
   };
   if (Object.keys(pendingSearchSettings).length) patch.searchSettings = pendingSearchSettings;
   if (pendingAccountDelay) patch.accountDelay = pendingAccountDelay;
@@ -1208,7 +1228,7 @@ async function startBot(bypassGuard = false, slot = null) {
     banner.style.display = 'block';
     banner.innerHTML = `<strong>启动被拦截：</strong>${escapeHtml(err.message)}` +
       (err.data?.code === 'ALREADY_COMPLETED_TODAY'
-        ? ` <button class="btn sm" style="margin-left:8px" onclick="resetToday(null)">清空今日标记</button>`
+        ? ` <button class="btn sm" style="margin-left:8px" data-action="reset-all-today">清空今日标记</button>`
         : '');
     toast(err.message);
   }
@@ -1223,11 +1243,11 @@ async function stopBot() {
   }
 }
 
-async function resetToday(encodedEmail) {
-  const email = encodedEmail ? decodeURIComponent(encodedEmail) : null;
+async function resetToday(email) {
+  const targetEmail = email ? String(email).trim() : null;
   try {
-    await api('/api/guard/reset-today', { method: 'POST', body: email ? { email } : {} });
-    toast(email ? `已重置 ${email} 的今日完成标记` : '已清空全部账号的今日完成标记');
+    await api('/api/guard/reset-today', { method: 'POST', body: targetEmail ? { email: targetEmail } : {} });
+    toast(targetEmail ? `已重置 ${targetEmail} 的今日完成标记` : '已清空全部账号的今日完成标记');
     await loadOverview();
   } catch (err) {
     toast('操作失败：' + err.message);
@@ -1270,7 +1290,7 @@ function classifyLog(entry) {
   const txt = entry.raw || entry.message || '';
   if (lvl === 'error' || /失败|错误|ERROR|locked|Fraud_UserWarning/i.test(txt)) return 'error';
   if (lvl === 'warn' || /警告|WARN|拦截|跳过/i.test(txt)) return 'warn';
-  if (/成功|SUCCESS|pointsGained|通过/i.test(txt)) return 'ok';
+  if (/成功|SUCCESS|pointsGained|获得积分=|通过/i.test(txt)) return 'ok';
   return 'info';
 }
 
@@ -1324,7 +1344,35 @@ function connectEvents() {
   es.onerror = () => {};
 }
 
+function bindActionDelegation() {
+  const containers = [
+    document.getElementById('run-accounts-tbody'),
+    document.getElementById('accounts-tbody'),
+    document.getElementById('session-tbody'),
+    document.getElementById('run-banner')
+  ];
+  for (const container of containers) {
+    if (!container) continue;
+    container.addEventListener('click', e => {
+      const btn = e.target && e.target.closest('button[data-action]');
+      if (!btn || btn.disabled) return;
+      const action = btn.dataset.action;
+      const slot = btn.dataset.slot != null ? Number(btn.dataset.slot) : null;
+      const email = btn.dataset.email ?? '';
+      if (action === 'start-slot' && Number.isInteger(slot)) startBot(false, slot);
+      else if (action === 'reset-today') resetToday(email);
+      else if (action === 'reset-all-today') resetToday(null);
+      else if (action === 'edit-account' && Number.isInteger(slot)) editAccount(slot);
+      else if (action === 'login-account') triggerAccountManualLogin(email, 'both');
+      else if (action === 'check-ip' && Number.isInteger(slot)) checkSingleAccountIp(slot);
+      else if (action === 'delete-account' && Number.isInteger(slot)) openDeleteModal(slot, email);
+      else if (action === 'delete-session') deleteSession(email);
+    });
+  }
+}
+
 buildWorkerGrid();
+bindActionDelegation();
 loadOverview();
 refreshIp(false);
 connectEvents();

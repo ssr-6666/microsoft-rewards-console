@@ -11,16 +11,21 @@ const ntfyQueue = new PQueue({
     carryoverConcurrencyCount: true
 })
 
+function sanitizeHeaderValue(value: string): string {
+    return value.replace(/[\r\n]+/g, ' ').trim()
+}
+
 export async function sendNtfy(config: WebhookNtfyConfig, content: string, level: LogLevel): Promise<void> {
     if (!config?.url) return
 
+    let priority = config.priority
     switch (level) {
         case 'error':
-            config.priority = 5 // Highest
+            priority = 5 // Highest
             break
 
         case 'warn':
-            config.priority = 4
+            priority = 4
             break
 
         default:
@@ -28,12 +33,14 @@ export async function sendNtfy(config: WebhookNtfyConfig, content: string, level
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'text/plain' }
-    if (config.title) headers['Title'] = config.title
-    if (config.tags?.length) headers['Tags'] = config.tags.join(',')
-    if (config.priority) headers['Priority'] = String(config.priority)
-    if (config.token) headers['Authorization'] = `Bearer ${config.token}`
+    if (config.title) headers['Title'] = sanitizeHeaderValue(config.title)
+    if (config.tags?.length) headers['Tags'] = sanitizeHeaderValue(config.tags.join(','))
+    if (priority) headers['Priority'] = String(priority)
+    if (config.token) headers['Authorization'] = `Bearer ${sanitizeHeaderValue(config.token)}`
 
-    const url = config.topic ? `${config.url}/${config.topic}` : config.url
+    const baseUrl = config.url.replace(/\/+$/, '')
+    const topic = config.topic?.trim().replace(/^\/+/, '')
+    const url = topic ? `${baseUrl}/${topic}` : baseUrl
 
     const request: HttpRequestConfig = {
         method: 'POST',
@@ -47,8 +54,9 @@ export async function sendNtfy(config: WebhookNtfyConfig, content: string, level
         try {
             await httpRequest(request)
         } catch (err) {
-            const status = (err as { response?: { status?: number } })?.response?.status
+            const status = (err as { response?: { status?: number }; status?: number })?.response?.status ?? (err as { status?: number })?.status
             if (status === 429) return
+            console.warn(`[Ntfy] 推送失败: ${err instanceof Error ? err.message : String(err)}`)
         }
     })
 }

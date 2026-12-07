@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 
 function resolveConfigPath(projectRoot) {
@@ -99,12 +100,23 @@ function validateLogFilter(value, path, errors) {
     }
 }
 
+function isSafeRelativeSessionPath(value) {
+    if (typeof value !== 'string') return false
+    const trimmed = value.trim()
+    if (!trimmed || trimmed.includes('\0')) return false
+    if (path.isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed) || /^[\\/]/.test(trimmed)) return false
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean)
+    return segments.length > 0 && !segments.some(seg => seg === '..')
+}
+
 function structuralValidate(cfg) {
     const errors = []
     if (!isObject(cfg)) {
         return { ok: false, errors: ['config must be a JSON object'] }
     }
-    if (typeof cfg.sessionPath !== 'string') errors.push('sessionPath must be a string')
+    if (!isSafeRelativeSessionPath(cfg.sessionPath)) {
+        errors.push('sessionPath must be a non-empty relative path within the project directory')
+    }
     if (!Number.isInteger(cfg.clusters) || cfg.clusters < 0) errors.push('clusters must be a non-negative integer')
     for (const k of BOOL_KEYS) {
         if (k in cfg && typeof cfg[k] !== 'boolean') errors.push(`${k} must be a boolean`)
@@ -142,7 +154,7 @@ function structuralValidate(cfg) {
                     search.queryEngines.some(
                         engine =>
                             typeof engine !== 'string' ||
-                            !/^(?:google|wikipedia|wikirandom|hackernews|reddit|local|rss(?:\.[A-Za-z0-9_-]+){0,2})$/.test(
+                            !/^(?:china|google|wikipedia|wikirandom|hackernews|reddit|local|rss(?:\.[A-Za-z0-9_-]+){0,2})$/.test(
                                 engine
                             )
                     ))
@@ -177,7 +189,7 @@ function structuralValidate(cfg) {
             if ('webhookLogFilter' in cfg.webhook) {
                 validateLogFilter(cfg.webhook.webhookLogFilter, 'webhook.webhookLogFilter', errors)
             }
-            for (const key of ['discord', 'ntfy', 'telegram']) {
+            for (const key of ['discord', 'ntfy', 'telegram', 'pushplus', 'serverchan', 'clawbot']) {
                 if (key in cfg.webhook && !isObject(cfg.webhook[key])) {
                     errors.push(`webhook.${key} must be an object`)
                 }
@@ -215,15 +227,51 @@ export async function validateConfig(cfg, { projectRoot, validatorModule } = {})
     return { ...res, value: cfg, via: 'structural-fallback' }
 }
 
-export function deepMerge(base, patch) {
-    if (Array.isArray(patch)) return patch // arrays replace wholesale
+const MAX_MERGE_DEPTH = 16
+const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
+function assertSafePatchValue(value, depth = 0) {
+    if (depth > MAX_MERGE_DEPTH) {
+        throw Object.assign(new Error('配置嵌套层数超过最大限制'), { code: 'BAD_REQUEST' })
+    }
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            assertSafePatchValue(item, depth + 1)
+        }
+        return
+    }
+    if (value && typeof value === 'object') {
+        for (const [k, v] of Object.entries(value)) {
+            if (UNSAFE_KEYS.has(k)) {
+                throw Object.assign(new Error(`Unsafe config key: ${k}`), { code: 'BAD_REQUEST' })
+            }
+            assertSafePatchValue(v, depth + 1)
+        }
+    }
+}
+
+export function deepMerge(base, patch, depth = 0) {
+    if (depth > MAX_MERGE_DEPTH) {
+        throw Object.assign(new Error('配置嵌套层数超过最大限制'), { code: 'BAD_REQUEST' })
+    }
+    if (Array.isArray(patch)) {
+        assertSafePatchValue(patch, depth)
+        return patch // arrays replace wholesale
+    }
     if (typeof patch !== 'object' || patch === null) return patch
-    const out = { ...(typeof base === 'object' && base !== null ? base : {}) }
+    const out = isObject(base) ? { ...base } : {}
     for (const [k, v] of Object.entries(patch)) {
-        if (['__proto__', 'prototype', 'constructor'].includes(k)) {
+        if (UNSAFE_KEYS.has(k)) {
             throw Object.assign(new Error(`Unsafe config key: ${k}`), { code: 'BAD_REQUEST' })
         }
-        out[k] = v && typeof v === 'object' && !Array.isArray(v) ? deepMerge(out[k], v) : v
+        if (Array.isArray(v)) {
+            assertSafePatchValue(v, depth + 1)
+            out[k] = v
+        } else if (v && typeof v === 'object') {
+            out[k] = deepMerge(out[k], v, depth + 1)
+        } else {
+            out[k] = v
+        }
     }
     return out
 }
@@ -262,8 +310,15 @@ export function writeConfigAtomic(projectRoot, cfg) {
             // best-effort backup
         }
     }
-    const tmp = `${target}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2))
-    fs.renameSync(tmp, target)
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`
+    try {
+        fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2))
+        fs.renameSync(tmp, target)
+    } catch (error) {
+        try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+        } catch {}
+        throw error
+    }
     return target
 }

@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 
@@ -255,7 +257,15 @@ export class ProcessManager extends EventEmitter {
     }
 
     _resolveEnv(envOverride) {
-        const env = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' }
+        const env = {}
+        for (const [key, value] of Object.entries(process.env)) {
+            if (!ENV_KEY_RE.test(key) || RESERVED_ENV_KEYS.has(key.toUpperCase())) continue
+            if (BLOCKED_ENV.has(key.toUpperCase())) continue
+            if (value == null || String(value).includes('\0')) continue
+            env[key] = value
+        }
+        env.FORCE_COLOR = '0'
+        env.NO_COLOR = '1'
         if (envOverride != null) {
             if (typeof envOverride !== 'object' || Array.isArray(envOverride)) {
                 const err = new Error('`env` must be a JSON object.')
@@ -276,7 +286,13 @@ export class ProcessManager extends EventEmitter {
                     err.code = 'BAD_REQUEST'
                     throw err
                 }
-                env[key] = String(value)
+                const strVal = String(value)
+                if (strVal.includes('\0')) {
+                    const err = new Error(`Environment override ${key} contains null byte.`)
+                    err.code = 'BAD_REQUEST'
+                    throw err
+                }
+                env[key] = strVal
             }
         }
         return env
@@ -343,7 +359,10 @@ export class ProcessManager extends EventEmitter {
         if (!this.child || this.pid == null) return
         try {
             if (IS_WIN) {
-                spawn('taskkill', ['/pid', String(this.pid), '/T', '/F'], { windowsHide: true })
+                const sysTaskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+                const taskkillBin = fs.existsSync(sysTaskkill) ? sysTaskkill : 'taskkill.exe'
+                const killer = spawn(taskkillBin, ['/pid', String(this.pid), '/T', '/F'], { windowsHide: true })
+                killer.on('error', () => {})
             } else {
                 try {
                     process.kill(-this.pid, signal)

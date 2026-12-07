@@ -135,10 +135,10 @@ export function loadJsonFile(possiblePaths, required = true) {
 
 export function loadConfig(projectRoot) {
     const possiblePaths = [
-        path.resolve(process.cwd(), 'config.json'),
         path.join(projectRoot, 'config.json'),
         path.join(projectRoot, 'dist', 'config.json'),
-        path.join(projectRoot, 'src', 'config.json')
+        path.join(projectRoot, 'src', 'config.json'),
+        path.resolve(process.cwd(), 'config.json')
     ]
 
     const result = loadJsonFile(possiblePaths, true)
@@ -156,12 +156,20 @@ export function loadConfig(projectRoot) {
     return result
 }
 
+const BLOCKED_ENV_KEYS = new Set([
+    'NODE_OPTIONS',
+    'NODE_PATH',
+    'LD_PRELOAD',
+    'DYLD_INSERT_LIBRARIES',
+    'ELECTRON_RUN_AS_NODE'
+])
+
 export function loadEnvFile(projectRoot) {
     const candidates = [
-        path.resolve(process.cwd(), '.env'),
         path.join(projectRoot, '.env'),
         path.join(projectRoot, 'dist', '.env'),
-        path.join(projectRoot, 'src', '.env')
+        path.join(projectRoot, 'src', '.env'),
+        path.resolve(process.cwd(), '.env')
     ]
 
     const envFile = candidates.find(p => fs.existsSync(p))
@@ -176,6 +184,7 @@ export function loadEnvFile(projectRoot) {
         if (eq === -1) continue
 
         const key = trimmed.slice(0, eq).trim()
+        if (!key || BLOCKED_ENV_KEYS.has(key.toUpperCase())) continue
         let value = trimmed.slice(eq + 1).trim()
 
         if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
@@ -319,11 +328,15 @@ export function setupCleanupHandlers(cleanupFn) {
 }
 
 export function getSessionDbPath(projectRoot, sessionPath) {
+    const safeSessionPath = String(sessionPath || 'sessions').trim()
+    if (!safeSessionPath || path.isAbsolute(safeSessionPath) || safeSessionPath.split(/[\\/]+/).includes('..')) {
+        throw new Error(`Invalid sessionPath (must be a relative path inside projectRoot): ${sessionPath}`)
+    }
     const candidates = [
-        path.resolve(process.cwd(), sessionPath, 'sessions.db'),
-        path.join(projectRoot, sessionPath, 'sessions.db'),
-        path.join(projectRoot, 'dist', sessionPath, 'sessions.db'),
-        path.join(projectRoot, 'src', sessionPath, 'sessions.db')
+        path.join(projectRoot, safeSessionPath, 'sessions.db'),
+        path.join(projectRoot, 'dist', safeSessionPath, 'sessions.db'),
+        path.join(projectRoot, 'src', safeSessionPath, 'sessions.db'),
+        path.resolve(process.cwd(), safeSessionPath, 'sessions.db')
     ]
 
     const found = candidates.find(p => fs.existsSync(p))
@@ -337,11 +350,12 @@ export function openSessionDb(dbPath, { readonly = false } = {}) {
 }
 
 export function ensureSessionSchema(db) {
+    db.exec('PRAGMA busy_timeout = 5000')
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec(`
         CREATE TABLE IF NOT EXISTS sessions (
-            email         TEXT NOT NULL,
+            email         TEXT NOT NULL COLLATE NOCASE,
             platform      TEXT NOT NULL,
             storage_state TEXT,
             fingerprint   TEXT,
@@ -366,21 +380,34 @@ export function closeSessionDb(db) {
 
 export function loadSessionRow(db, email, platform) {
     const row = db
-        .prepare('SELECT storage_state, fingerprint, updated_at FROM sessions WHERE email = ? AND platform = ?')
+        .prepare(
+            'SELECT storage_state, fingerprint, updated_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ? ORDER BY updated_at DESC LIMIT 1'
+        )
         .get(email, platform)
 
     if (!row) return null
 
+    let storageState = null
+    let fingerprint = null
+    try {
+        storageState = row.storage_state ? JSON.parse(row.storage_state) : null
+    } catch {}
+    try {
+        fingerprint = row.fingerprint ? JSON.parse(row.fingerprint) : null
+    } catch {}
+
     return {
-        storageState: row.storage_state ? JSON.parse(row.storage_state) : null,
-        fingerprint: row.fingerprint ? JSON.parse(row.fingerprint) : null,
+        storageState,
+        fingerprint,
         updatedAt: row.updated_at
     }
 }
 
 export function loadResolvedRegionRow(db, email) {
     try {
-        const row = db.prepare('SELECT resolved_region FROM account_metadata WHERE email = ?').get(email)
+        const row = db
+            .prepare('SELECT resolved_region FROM account_metadata WHERE LOWER(email) = LOWER(?)')
+            .get(email)
         return row?.resolved_region ?? undefined
     } catch {
         return undefined
@@ -419,6 +446,11 @@ export function saveSessionRow(db, email, platform, storageState, fingerprint, p
             fingerprint ? JSON.stringify(fingerprint) : null,
             Date.now()
         )
+        db.prepare('DELETE FROM sessions WHERE LOWER(email) = LOWER(?) AND email != ? AND platform = ?').run(
+            email,
+            email,
+            platform
+        )
         return
     }
 
@@ -430,6 +462,11 @@ export function saveSessionRow(db, email, platform, storageState, fingerprint, p
              storage_state = excluded.storage_state,
              updated_at = excluded.updated_at`
     ).run(email, platform, JSON.stringify(sanitizedState), Date.now())
+    db.prepare('DELETE FROM sessions WHERE LOWER(email) = LOWER(?) AND email != ? AND platform = ?').run(
+        email,
+        email,
+        platform
+    )
 }
 
 export function listSessionRows(db) {

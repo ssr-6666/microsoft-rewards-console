@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { z } from 'zod'
 import semver from 'semver'
 import ms, { StringValue } from 'ms'
@@ -126,6 +127,13 @@ const WebhookSchema = z.object({
             channel: z.string().optional()
         })
         .optional(),
+    serverchan: z
+        .object({
+            enabled: z.boolean().optional(),
+            sendKey: z.string(),
+            title: z.string().optional()
+        })
+        .optional(),
     clawbot: z
         .object({
             enabled: z.boolean().optional(),
@@ -135,8 +143,30 @@ const WebhookSchema = z.object({
     webhookLogFilter: LogFilterSchema
 })
 
+function isSafeRelativeSessionPath(value: string): boolean {
+    const trimmed = value.trim()
+    if (!trimmed || trimmed.includes('\0')) return false
+    if (path.isAbsolute(trimmed) || path.win32.isAbsolute(trimmed) || path.posix.isAbsolute(trimmed)) return false
+    if (/^[a-zA-Z]:/.test(trimmed)) return false
+
+    const segments = trimmed.replace(/\\/g, '/').split('/').filter(Boolean)
+    if (!segments.length || segments.some(segment => segment === '..')) return false
+
+    const virtualRoot = path.resolve('/')
+    const resolvedTarget = path.resolve(virtualRoot, trimmed)
+    const relative = path.relative(virtualRoot, resolvedTarget)
+    return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
 export const ConfigSchema = z.object({
-    sessionPath: z.string(),
+    sessionPath: z
+        .string()
+        .trim()
+        .min(1, 'sessionPath must be a non-empty relative path')
+        .refine(
+            isSafeRelativeSessionPath,
+            'sessionPath must be a relative path inside the project without ".." traversal'
+        ),
     headless: z.boolean(),
     browserChannel: z.enum(['chromium', 'chrome', 'msedge']).default('chromium'),
     clusters: z.number().int().nonnegative(),
@@ -348,6 +378,10 @@ const defaultConfig: Config = {
         regexPatterns: []
     },
     webhook: {
+        serverchan: {
+            enabled: false,
+            sendKey: ''
+        },
         webhookLogFilter: {
             enabled: false,
             mode: 'whitelist',
