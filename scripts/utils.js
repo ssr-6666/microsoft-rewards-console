@@ -328,8 +328,16 @@ export function setupCleanupHandlers(cleanupFn) {
 }
 
 export function getSessionDbPath(projectRoot, sessionPath) {
-    const safeSessionPath = String(sessionPath || 'sessions').trim()
-    if (!safeSessionPath || path.isAbsolute(safeSessionPath) || safeSessionPath.split(/[\\/]+/).includes('..')) {
+    const safeSessionPath = String(sessionPath ?? 'sessions').trim()
+    if (
+        !safeSessionPath ||
+        safeSessionPath.includes('\0') ||
+        path.isAbsolute(safeSessionPath) ||
+        path.win32.isAbsolute(safeSessionPath) ||
+        path.posix.isAbsolute(safeSessionPath) ||
+        /^[a-zA-Z]:/.test(safeSessionPath) ||
+        safeSessionPath.split(/[\\/]+/).includes('..')
+    ) {
         throw new Error(`Invalid sessionPath (must be a relative path inside projectRoot): ${sessionPath}`)
     }
     const candidates = [
@@ -414,6 +422,18 @@ export function loadResolvedRegionRow(db, email) {
     }
 }
 
+function resolveExistingSessionEmail(db, email, platform) {
+    const exact = db
+        .prepare('SELECT email FROM sessions WHERE email = ? AND platform = ? LIMIT 1')
+        .get(email, platform)
+    if (exact?.email) return exact.email
+
+    const insensitive = db
+        .prepare('SELECT email FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(email, platform)
+    return insensitive?.email ?? email
+}
+
 export function saveSessionRow(db, email, platform, storageState, fingerprint, persistFingerprint = true) {
     if (platform !== 'mobile' && platform !== 'desktop') {
         throw new Error(`Unsupported session platform: ${platform}`)
@@ -429,6 +449,7 @@ export function saveSessionRow(db, email, platform, storageState, fingerprint, p
             cookie => cookie.expires === -1 || !Number.isFinite(cookie.expires) || cookie.expires > nowSeconds
         )
     }
+    const targetEmail = resolveExistingSessionEmail(db, email, platform)
 
     if (persistFingerprint) {
         db.prepare(
@@ -440,15 +461,15 @@ export function saveSessionRow(db, email, platform, storageState, fingerprint, p
                  fingerprint = excluded.fingerprint,
                  updated_at = excluded.updated_at`
         ).run(
-            email,
+            targetEmail,
             platform,
             JSON.stringify(sanitizedState),
             fingerprint ? JSON.stringify(fingerprint) : null,
             Date.now()
         )
         db.prepare('DELETE FROM sessions WHERE LOWER(email) = LOWER(?) AND email != ? AND platform = ?').run(
-            email,
-            email,
+            targetEmail,
+            targetEmail,
             platform
         )
         return
@@ -461,10 +482,10 @@ export function saveSessionRow(db, email, platform, storageState, fingerprint, p
          DO UPDATE SET
              storage_state = excluded.storage_state,
              updated_at = excluded.updated_at`
-    ).run(email, platform, JSON.stringify(sanitizedState), Date.now())
+    ).run(targetEmail, platform, JSON.stringify(sanitizedState), Date.now())
     db.prepare('DELETE FROM sessions WHERE LOWER(email) = LOWER(?) AND email != ? AND platform = ?').run(
-        email,
-        email,
+        targetEmail,
+        targetEmail,
         platform
     )
 }

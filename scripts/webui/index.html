@@ -1182,7 +1182,7 @@ async function saveConfig() {
 
 async function saveGuard() {
   try {
-    await api('/api/guard', {
+    const res = await api('/api/guard', {
       method: 'PUT',
       body: {
         expectedCountry: document.getElementById('guard-country').value,
@@ -1195,7 +1195,13 @@ async function saveGuard() {
         notifyOnFinish: document.getElementById('guard-notify-finish').checked
       }
     });
-    toast('护栏配置已保存');
+    if (res.taskSyncError) {
+      toast('护栏配置已保存，但计划任务延迟同步失败：' + res.taskSyncError);
+    } else if (res.taskSynced) {
+      toast('护栏配置已保存，已自动同步开机计划任务延迟');
+    } else {
+      toast('护栏配置已保存');
+    }
     await loadOverview();
     await refreshIp(false);
   } catch (err) {
@@ -1288,7 +1294,7 @@ async function shutdownServer() {
 function classifyLog(entry) {
   const lvl = (entry.level || 'info').toLowerCase();
   const txt = entry.raw || entry.message || '';
-  if (lvl === 'error' || /失败|错误|ERROR|locked|Fraud_UserWarning/i.test(txt)) return 'error';
+  if (lvl === 'error' || /失败|错误|ERROR|ACCOUNT_LOCKED|\baccount\s+locked\b|账户已被锁定|Fraud_UserWarning/i.test(txt)) return 'error';
   if (lvl === 'warn' || /警告|WARN|拦截|跳过/i.test(txt)) return 'warn';
   if (/成功|SUCCESS|pointsGained|获得积分=|通过/i.test(txt)) return 'ok';
   return 'info';

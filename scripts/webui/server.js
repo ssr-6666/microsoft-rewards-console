@@ -26,6 +26,7 @@ import {
     updateRunLock,
     releaseRunLock,
     stopExternalGuard,
+    stopProcessTree,
     loadGuardConfig,
     saveGuardConfig,
     getCompletionState,
@@ -510,7 +511,18 @@ function reorderAccountsInEnv(envPath, orderedSlots) {
     if (fs.existsSync(envPath)) fs.copyFileSync(envPath, bak)
     try {
         fs.writeFileSync(tmp, out.join('\n').replace(/\n+$/, '') + '\n', 'utf8')
-        fs.renameSync(tmp, envPath)
+        try {
+            fs.renameSync(tmp, envPath)
+        } catch (err) {
+            if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+                fs.copyFileSync(tmp, envPath)
+                try {
+                    fs.unlinkSync(tmp)
+                } catch {}
+            } else {
+                throw err
+            }
+        }
     } catch (error) {
         try {
             if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
@@ -1620,8 +1632,14 @@ const server = http.createServer(async (req, res) => {
                     ])
                 }
                 if (loginChild && !loginChild.killed) {
+                    if (loginChild.pid) {
+                        await Promise.race([
+                            stopProcessTree(loginChild.pid).catch(() => {}),
+                            new Promise(r => setTimeout(r, 800))
+                        ])
+                    }
                     try {
-                        loginChild.kill()
+                        if (!loginChild.killed) loginChild.kill()
                     } catch {}
                 }
                 releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })

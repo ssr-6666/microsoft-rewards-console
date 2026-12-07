@@ -105,7 +105,7 @@ function ensureAccount(state, email) {
         }
     }
     Object.defineProperty(acc, '_searchLive', {
-        value: { search: 0, bonus: 0 },
+        value: { search: 0, bonus: 0, read: 0 },
         enumerable: false,
         writable: true,
         configurable: true
@@ -188,10 +188,11 @@ function pointEventSource(title, message) {
             }
             return null
         case 'READ-TO-EARN':
-            return (message.startsWith('文章后的积分变化') ||
-                    message.startsWith('未获得积分，停止读文赚积分') ||
-                    message.startsWith('已阅读第') ||
-                    message.startsWith('读文赚积分完成')) ? 'read' : null
+            if (message.startsWith('已阅读第')) return 'read-live'
+            if (message.startsWith('读文赚积分完成') || message.startsWith('未获得积分，停止读文赚积分')) {
+                return 'read-summary'
+            }
+            return null
         case 'DAILY-CHECK-IN':
             return message.startsWith('每日签到完成') ? 'checkIn' : null
         case 'CLAIM-BONUS-POINTS':
@@ -277,6 +278,7 @@ function applyLivePoints(state, entry) {
         if (acc._searchLive) {
             acc._searchLive.search = 0
             acc._searchLive.bonus = 0
+            acc._searchLive.read = 0
         }
         if (changed) touch(acc)
         return changed
@@ -289,8 +291,8 @@ function applyLivePoints(state, entry) {
     const balance = firstNumericField(msg, ['currentBalance', '当前余额', '现余额'])
     if (gained == null && balance == null) return false
 
-    if (sourceTag === 'search-live' || sourceTag === 'bonus-live') {
-        const source = sourceTag === 'search-live' ? 'search' : 'bonus'
+    if (sourceTag === 'search-live' || sourceTag === 'bonus-live' || sourceTag === 'read-live') {
+        const source = sourceTag === 'search-live' ? 'search' : sourceTag === 'bonus-live' ? 'bonus' : 'read'
         const acc = target()
         if (acc && gained > 0 && acc._searchLive) {
             acc._searchLive[source] = (acc._searchLive[source] || 0) + gained
@@ -298,8 +300,8 @@ function applyLivePoints(state, entry) {
         return addGain(acc, gained ?? 0, balance, source)
     }
 
-    if (sourceTag === 'search-summary' || sourceTag === 'bonus-summary') {
-        const source = sourceTag === 'search-summary' ? 'search' : 'bonus'
+    if (sourceTag === 'search-summary' || sourceTag === 'bonus-summary' || sourceTag === 'read-summary') {
+        const source = sourceTag === 'search-summary' ? 'search' : sourceTag === 'bonus-summary' ? 'bonus' : 'read'
         const acc = target()
         if (!acc) return false
         const already = acc._searchLive?.[source] ?? 0

@@ -132,7 +132,18 @@ function writeAtomic(envPath, lines) {
   }
   try {
     fs.writeFileSync(tmp, lines.join('\n'))
-    fs.renameSync(tmp, envPath)
+    try {
+      fs.renameSync(tmp, envPath)
+    } catch (err) {
+      if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+        fs.copyFileSync(tmp, envPath)
+        try {
+          fs.unlinkSync(tmp)
+        } catch {}
+      } else {
+        throw err
+      }
+    }
   } catch (error) {
     try {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp)

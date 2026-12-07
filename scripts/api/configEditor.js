@@ -313,7 +313,18 @@ export function writeConfigAtomic(projectRoot, cfg) {
     const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`
     try {
         fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2))
-        fs.renameSync(tmp, target)
+        try {
+            fs.renameSync(tmp, target)
+        } catch (err) {
+            if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+                fs.copyFileSync(tmp, target)
+                try {
+                    fs.unlinkSync(tmp)
+                } catch {}
+            } else {
+                throw err
+            }
+        }
     } catch (error) {
         try {
             if (fs.existsSync(tmp)) fs.unlinkSync(tmp)

@@ -1223,9 +1223,26 @@ async function runCli() {
     }
 
     const runState = createRunState()
-    let stdoutBuf = ''
+    const streamBufs = { stdout: '', stderr: '' }
     let sawBotWarning = false
     let sawLoginError = false
+    const BOT_WARNING_RE = /Fraud_UserWarning|BotScore|ACCOUNT_LOCKED|\baccount\s+locked\b|账户已被锁定/i
+    const LOGIN_ERROR_RE = /未配置密码|Login failed|LOGIN.*致命错误|无法返回登录方式/i
+
+    const processLine = (source, rawLine) => {
+        const line = rawLine.replace(/\r$/, '')
+        if (!line.trim()) return
+        if (BOT_WARNING_RE.test(line)) sawBotWarning = true
+        if (LOGIN_ERROR_RE.test(line)) sawLoginError = true
+        const entry = parseLogLine(line, source)
+        applyLogToRunState(runState, entry)
+    }
+
+    const flushStream = source => {
+        const rest = streamBufs[source]
+        streamBufs[source] = ''
+        if (rest) processLine(source, rest)
+    }
 
     const exitCode = await new Promise(resolve => {
         const child = spawn(process.execPath, [distEntry], {
@@ -1239,23 +1256,31 @@ async function runCli() {
             updateRunLock({ childPid: child.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
         }
 
+        let settled = false
+        const finishChild = code => {
+            if (settled) return
+            settled = true
+            flushStream('stdout')
+            flushStream('stderr')
+            activeChild = null
+            resolve(code ?? 1)
+        }
+
         const handleChunk = (source, chunk) => {
             const text = chunk.toString('utf8')
             process.stdout.write(text)
             try {
                 fs.appendFileSync(logPath, text, 'utf8')
             } catch {}
-            if (/Fraud_UserWarning|BotScore|ACCOUNT_LOCKED|locked/i.test(text)) sawBotWarning = true
-            if (/未配置密码|Login failed|LOGIN.*致命错误|无法返回登录方式/i.test(text)) sawLoginError = true
+            if (BOT_WARNING_RE.test(text)) sawBotWarning = true
+            if (LOGIN_ERROR_RE.test(text)) sawLoginError = true
 
-            stdoutBuf += text
+            streamBufs[source] += text
             let idx
-            while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
-                const line = stdoutBuf.slice(0, idx).replace(/\r$/, '')
-                stdoutBuf = stdoutBuf.slice(idx + 1)
-                if (!line.trim()) continue
-                const entry = parseLogLine(line, source)
-                applyLogToRunState(runState, entry)
+            while ((idx = streamBufs[source].indexOf('\n')) !== -1) {
+                const line = streamBufs[source].slice(0, idx)
+                streamBufs[source] = streamBufs[source].slice(idx + 1)
+                processLine(source, line)
             }
         }
 
@@ -1263,11 +1288,10 @@ async function runCli() {
         child.stderr?.on('data', chunk => handleChunk('stderr', chunk))
         child.once('error', err => {
             appendGuardLog(`[ERROR] 子进程异常: ${err.message}`)
-            resolve(1)
+            finishChild(1)
         })
-        child.once('exit', code => {
-            activeChild = null
-            resolve(code ?? 1)
+        child.once('close', code => {
+            finishChild(code)
         })
     })
 

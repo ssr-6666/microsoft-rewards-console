@@ -62,6 +62,12 @@ export async function ensureClawBotReady(config?: WebhookClawBotConfig): Promise
     let auth = loadClawBotAuth(config.authFile)
 
     if (!auth) {
+        if (!process.stdin.isTTY) {
+            console.warn(
+                '[ClawBot] 已启用微信 ClawBot 推送但尚未登录，当前为非交互式后台模式，已跳过扫码等待（请先在终端运行一次完成扫码）'
+            )
+            return false
+        }
         console.warn('[ClawBot] 已启用微信 ClawBot 推送但尚未登录，开始扫码连接（等待 5 分钟）…')
         const result = await loginClawBotInteractive(config.authFile)
         if (!result.ok || !result.auth) {
@@ -72,6 +78,12 @@ export async function ensureClawBotReady(config?: WebhookClawBotConfig): Promise
     }
 
     if (!auth.contextToken) {
+        if (!process.stdin.isTTY) {
+            console.warn(
+                '[ClawBot] 微信 ClawBot 尚未激活，当前为非交互式后台模式，已跳过激活等待（请先在终端运行一次并给「微信 ClawBot」发消息激活）'
+            )
+            return false
+        }
         console.warn('[ClawBot] 需要激活：请现在在手机微信中给「微信 ClawBot」发送一条任意消息（等待 2 分钟）…')
         const activated = await waitForClawBotActivation(auth, config.authFile, 2 * 60 * 1000)
         if (!activated) {
