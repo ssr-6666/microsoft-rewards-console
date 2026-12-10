@@ -12,6 +12,7 @@ interface TokenResponse {
 }
 
 export class MobileAccessLogin {
+    private static readonly MAX_ATTEMPTS = 2
     private clientId = '0000000040170455'
     private authUrl = URLs.auth.oauthAuthorize
     private redirectUrl = URLs.auth.oauthRedirect
@@ -20,75 +21,80 @@ export class MobileAccessLogin {
 
     constructor(
         private bot: MicrosoftRewardsBot,
-        private page: Page
+        private page: Page,
+        private retryDelayMs = 3000
     ) {}
 
+    /**
+     * 获取移动应用 OAuth 访问令牌；当默认 HTTP 客户端超时或失败时自动回退至浏览器上下文通道，
+     * 并在遇到授权码过期（invalid_grant）或临时故障时重新解析授权码再试一次。
+     */
     async get(email: string): Promise<string> {
         try {
-            const authorizeUrl = new URL(this.authUrl)
-            authorizeUrl.searchParams.append('response_type', 'code')
-            authorizeUrl.searchParams.append('client_id', this.clientId)
-            authorizeUrl.searchParams.append('redirect_uri', this.redirectUrl)
-            authorizeUrl.searchParams.append('scope', this.scope)
-            authorizeUrl.searchParams.append('state', randomBytes(16).toString('hex'))
-            authorizeUrl.searchParams.append('access_type', 'offline_access')
-            authorizeUrl.searchParams.append('login_hint', email)
+            let preferBrowserChannel = false
+            let lastTokenResponse: TokenResponse | null = null
 
-            this.bot.logger.debug(
-                this.bot.isMobile,
-                'LOGIN-APP',
-                `认证URL构建完成: ${authorizeUrl.origin}${authorizeUrl.pathname}`
-            )
-
-            let code = await this.resolveCodeViaRequest(authorizeUrl)
-            if (!code) {
+            for (let attempt = 1; attempt <= MobileAccessLogin.MAX_ATTEMPTS; attempt++) {
+                const authorizeUrl = this.buildAuthorizeUrl(email)
                 this.bot.logger.debug(
                     this.bot.isMobile,
                     'LOGIN-APP',
-                    '基于请求的OAuth未返回代码，通过当前浏览器上下文重试'
+                    `认证URL构建完成 (第 ${attempt}/${MobileAccessLogin.MAX_ATTEMPTS} 轮): ${authorizeUrl.origin}${authorizeUrl.pathname}`
                 )
-                code = await this.resolveCodeViaBrowser(authorizeUrl)
+
+                const code = await this.resolveCode(authorizeUrl)
+                if (!code) {
+                    if (attempt < MobileAccessLogin.MAX_ATTEMPTS) {
+                        this.bot.logger.warn(
+                            this.bot.isMobile,
+                            'LOGIN-APP',
+                            `第 ${attempt} 轮未解析到移动OAuth代码，${this.retryDelayMs}ms 后重试`
+                        )
+                        await this.waitRetryDelay()
+                        continue
+                    }
+
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN-APP',
+                        '无法解析移动OAuth代码 - 本次运行将跳过应用活动'
+                    )
+                    return ''
+                }
+
+                this.bot.logger.debug(this.bot.isMobile, 'LOGIN-APP', '已解析OAuth代码，正在交换访问令牌')
+                const payload = this.buildTokenPayload(code)
+                const result = await this.exchangeWithFallback(payload, preferBrowserChannel)
+                lastTokenResponse = result.response
+                if (result.httpChannelFailed) {
+                    preferBrowserChannel = true
+                }
+
+                if (result.response?.access_token) {
+                    this.bot.logger.info(this.bot.isMobile, 'LOGIN-APP', '移动访问令牌已接收')
+                    return result.response.access_token
+                }
+
+                if (attempt < MobileAccessLogin.MAX_ATTEMPTS) {
+                    const reason = result.response?.error ?? 'channel_unavailable'
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN-APP',
+                        `第 ${attempt} 轮移动令牌交换未成功 (${reason})，等待 ${this.retryDelayMs}ms 后重新解析OAuth代码重试`
+                    )
+                    preferBrowserChannel = true
+                    await this.waitRetryDelay()
+                }
             }
 
-            if (!code) {
-                this.bot.logger.warn(
-                    this.bot.isMobile,
-                    'LOGIN-APP',
-                    '无法解析移动OAuth代码 - 本次运行将跳过应用活动'
-                )
-                return ''
-            }
-
-            this.bot.logger.debug(this.bot.isMobile, 'LOGIN-APP', '已解析OAuth代码，正在交换访问令牌')
-
-            const data = new URLSearchParams()
-            data.append('grant_type', 'authorization_code')
-            data.append('client_id', this.clientId)
-            data.append('code', code)
-            data.append('redirect_uri', this.redirectUrl)
-            data.append('scope', this.scope)
-
-            const response = await this.bot.http.request<TokenResponse>({
-                url: this.tokenUrl,
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                data: data.toString()
-            })
-
-            const token = response?.data?.access_token ?? ''
-            if (!token) {
-                const error = response?.data?.error ?? 'unknown_error'
-                const description = response?.data?.error_description ?? 'No access_token in token response'
-                this.bot.logger.warn(
-                    this.bot.isMobile,
-                    'LOGIN-APP',
-                    `移动令牌交换失败 | error=${error} | description=${description}`
-                )
-                return ''
-            }
-
-            this.bot.logger.info(this.bot.isMobile, 'LOGIN-APP', '移动访问令牌已接收')
-            return token
+            const error = lastTokenResponse?.error ?? 'unknown_error'
+            const description = lastTokenResponse?.error_description ?? 'No access_token in token response'
+            this.bot.logger.warn(
+                this.bot.isMobile,
+                'LOGIN-APP',
+                `移动令牌交换失败 | error=${error} | description=${description}`
+            )
+            return ''
         } catch (error) {
             this.bot.logger.error(
                 this.bot.isMobile,
@@ -97,6 +103,130 @@ export class MobileAccessLogin {
             )
             return ''
         }
+    }
+
+    private buildAuthorizeUrl(email: string): URL {
+        const authorizeUrl = new URL(this.authUrl)
+        authorizeUrl.searchParams.append('response_type', 'code')
+        authorizeUrl.searchParams.append('client_id', this.clientId)
+        authorizeUrl.searchParams.append('redirect_uri', this.redirectUrl)
+        authorizeUrl.searchParams.append('scope', this.scope)
+        authorizeUrl.searchParams.append('state', randomBytes(16).toString('hex'))
+        authorizeUrl.searchParams.append('access_type', 'offline_access')
+        authorizeUrl.searchParams.append('login_hint', email)
+        return authorizeUrl
+    }
+
+    private buildTokenPayload(code: string): string {
+        const data = new URLSearchParams()
+        data.append('grant_type', 'authorization_code')
+        data.append('client_id', this.clientId)
+        data.append('code', code)
+        data.append('redirect_uri', this.redirectUrl)
+        data.append('scope', this.scope)
+        return data.toString()
+    }
+
+    private async resolveCode(authorizeUrl: URL): Promise<string> {
+        const directCode = await this.resolveCodeViaRequest(authorizeUrl)
+        if (directCode) return directCode
+
+        this.bot.logger.debug(
+            this.bot.isMobile,
+            'LOGIN-APP',
+            '基于请求的OAuth未返回代码，通过当前浏览器上下文重试'
+        )
+        return this.resolveCodeViaBrowser(authorizeUrl)
+    }
+
+    private async exchangeWithFallback(
+        body: string,
+        preferBrowserChannel: boolean
+    ): Promise<{ response: TokenResponse | null; httpChannelFailed: boolean }> {
+        if (preferBrowserChannel) {
+            const browserRes = await this.exchangeCodeViaBrowser(body)
+            if (browserRes?.access_token || browserRes?.error === 'invalid_grant') {
+                return { response: browserRes, httpChannelFailed: false }
+            }
+
+            const httpRes = await this.exchangeCodeViaHttp(body)
+            return {
+                response: httpRes ?? browserRes,
+                httpChannelFailed: httpRes === null
+            }
+        }
+
+        const httpRes = await this.exchangeCodeViaHttp(body)
+        if (httpRes?.access_token || httpRes?.error === 'invalid_grant') {
+            return { response: httpRes, httpChannelFailed: false }
+        }
+
+        const httpChannelFailed = httpRes === null
+        this.bot.logger.warn(
+            this.bot.isMobile,
+            'LOGIN-APP',
+            httpChannelFailed
+                ? '默认HTTP通道交换移动令牌超时或无响应，正切换至浏览器上下文通道重试'
+                : `默认HTTP通道未返回可用令牌 (${httpRes?.error ?? 'unknown_error'})，正切换至浏览器上下文通道重试`
+        )
+
+        const browserRes = await this.exchangeCodeViaBrowser(body)
+        return {
+            response: browserRes ?? httpRes,
+            httpChannelFailed
+        }
+    }
+
+    private async exchangeCodeViaHttp(body: string): Promise<TokenResponse | null> {
+        try {
+            const response = await this.bot.http.request<TokenResponse>({
+                url: this.tokenUrl,
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                data: body,
+                timeout: 25000,
+                retries: 2
+            })
+
+            const data = response?.data
+            if (!data || typeof data !== 'object') return null
+            return data
+        } catch (error) {
+            this.bot.logger.debug(
+                this.bot.isMobile,
+                'LOGIN-APP',
+                `HTTP通道令牌请求异常: ${error instanceof Error ? error.message : String(error)}`
+            )
+            return null
+        }
+    }
+
+    private async exchangeCodeViaBrowser(body: string): Promise<TokenResponse | null> {
+        try {
+            const response = await this.page.request.post(this.tokenUrl, {
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                data: body,
+                timeout: 25000
+            })
+
+            const rawText = await response.text()
+            if (!rawText) return null
+
+            const parsed = JSON.parse(rawText) as TokenResponse
+            return parsed && typeof parsed === 'object' ? parsed : null
+        } catch (error) {
+            this.bot.logger.debug(
+                this.bot.isMobile,
+                'LOGIN-APP',
+                `浏览器上下文通道令牌请求异常: ${error instanceof Error ? error.message : String(error)}`
+            )
+            return null
+        }
+    }
+
+    private waitRetryDelay(): Promise<void> {
+        if (this.retryDelayMs <= 0) return Promise.resolve()
+        return new Promise(resolve => setTimeout(resolve, this.retryDelayMs))
     }
 
     private async resolveCodeViaRequest(authorizeUrl: URL): Promise<string> {

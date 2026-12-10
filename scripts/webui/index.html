@@ -421,6 +421,7 @@
         <label class="row" style="gap:6px"><input type="checkbox" id="cfg-headless" /> 无头模式（后台隐藏浏览器不弹窗）</label>
         <label class="row" style="gap:6px"><input type="checkbox" id="cfg-skip-today" /> 今日完成后自动跳过</label>
         <label class="row" style="gap:6px"><input type="checkbox" id="cfg-stop-bot" checked /> 遇到微软 Bot 告警立即中止（保护主力号）</label>
+        <label class="row" style="gap:6px"><input type="checkbox" id="cfg-edge-browsing" /> 后台 Edge 30 分钟浏览（实验性，与搜索并行上报）</label>
         <label class="row" style="gap:6px"><input type="checkbox" id="cfg-debug" /> 调试日志</label>
       </div>
 
@@ -808,6 +809,7 @@ function renderOverview() {
       if (el) el.checked = Boolean(cfg.workers?.[key]);
     }
     document.getElementById('cfg-headless').checked = Boolean(cfg.headless);
+    document.getElementById('cfg-edge-browsing').checked = Boolean(cfg.experimental?.edgeBrowsing);
     document.getElementById('cfg-skip-today').checked = Boolean(cfg.humanize?.enabled !== false && cfg.humanize?.skipWhenCompletedToday);
     document.getElementById('cfg-stop-bot').checked = !cfg.contintueOnBotWarning;
     document.getElementById('cfg-debug').checked = Boolean(cfg.debugLogs);
@@ -1165,6 +1167,9 @@ async function saveConfig() {
     debugLogs: document.getElementById('cfg-debug').checked,
     contintueOnBotWarning: !document.getElementById('cfg-stop-bot').checked,
     workers,
+    experimental: {
+      edgeBrowsing: document.getElementById('cfg-edge-browsing').checked
+    },
     humanize: skipToday ? { enabled: true, skipWhenCompletedToday: true } : { skipWhenCompletedToday: false }
   };
   if (Object.keys(pendingSearchSettings).length) patch.searchSettings = pendingSearchSettings;
