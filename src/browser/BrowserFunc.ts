@@ -27,6 +27,12 @@ export default class BrowserFunc {
         this.bot = bot
     }
 
+    public resetAccountState(): void {
+        this.rewardsDeploymentId = ''
+        this.useFlyoutDashboardFallback = false
+        this.botMetricsLoggedPlatforms.clear()
+    }
+
     async getDashboardData(cookies?: Cookie[]): Promise<DashboardData> {
         const fingerprintHeaders = { ...(this.bot.fingerprint?.headers ?? {}) }
         delete fingerprintHeaders['Cookie']

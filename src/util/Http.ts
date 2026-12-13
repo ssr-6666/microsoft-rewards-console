@@ -92,6 +92,7 @@ export function redactUrlSecrets(text: string): string {
         .replace(/([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1***:***@')
         .replace(/([?&](?:appkey|token|sendkey|bot|bot_token|access_token|secret|password)=)([^&#\s"']+)/gi, '$1***')
         .replace(/(\/bot)([^/\s?#"']+)(?=\/|$|\?)/gi, '$1***')
+        .replace(/(\/api(?:\/v\d+)?\/webhooks\/\d+\/)([^/\s?#"']+)/gi, '$1***')
         .replace(/((?:https?:\/\/)?sctapi\.ft07\.com\/)([^./\s?"']+)(\.send)/gi, '$1***$3')
 }
 

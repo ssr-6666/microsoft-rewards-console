@@ -724,9 +724,12 @@ export class MicrosoftRewardsBot {
         this.cookies = { mobile: [], desktop: [] }
         this.fingerprintMobile = undefined
         this.fingerprintDesktop = undefined
+        this.nextActions = {}
+        this.nextRouterStateTree = ''
         this.reactSnapshot = null
         this.reactSnapshots = { mobile: null, desktop: null }
         this.searchTopicsCache = null
+        this.browser.func.resetAccountState()
 
         const apiSearch = this.config.experimental.apiSearch
         const apiSearchOnBing = this.config.experimental.apiSearchOnBing

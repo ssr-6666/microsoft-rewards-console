@@ -1,4 +1,4 @@
-import { httpRequest } from '../util/Http'
+import { httpRequest, redactUrlSecrets } from '../util/Http'
 import type { HttpRequestConfig } from '../util/Http'
 import PQueue from 'p-queue'
 import type { LogLevel } from './Logger'
@@ -47,8 +47,13 @@ export async function sendDiscord(discordUrl: string, content: string, level: Lo
         try {
             await httpRequest(request)
         } catch (err) {
-            const status = (err as { response?: { status?: number } })?.response?.status
+            const status =
+                (err as { response?: { status?: number }; status?: number })?.response?.status ??
+                (err as { status?: number })?.status
             if (status === 429) return
+            console.warn(
+                `[Discord] 推送失败: ${redactUrlSecrets(err instanceof Error ? err.message : String(err))}`
+            )
         }
     })
 }

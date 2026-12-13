@@ -3,9 +3,25 @@ import path from 'path'
 import { createHash } from 'crypto'
 import type { Page } from 'patchright'
 import { formatLocalTimestamp } from '../logging/Logger'
+import { getProjectRoot } from './Load'
+import { isBrowserClosedError } from './Utils'
 
 interface UnknownPageDiagnosticOptions {
     platform: 'mobile' | 'desktop'
+}
+
+export interface ErrorDiagnosticOptions {
+    cooldownMs?: number
+    baseDir?: string
+}
+
+const ERROR_DIAGNOSTIC_COOLDOWN_MS = 15_000
+let lastErrorDiagnosticAt = 0
+let errorDiagnosticInFlight = false
+
+export function resetErrorDiagnosticThrottle(): void {
+    lastErrorDiagnosticAt = 0
+    errorDiagnosticInFlight = false
 }
 
 function safePathSegment(value: string, fallback: string): string {
@@ -34,48 +50,77 @@ function unknownPageOutputDir(rawUrl: string, capturedAt: string, platform: stri
     const urlFolder = `${pathname}-${urlHash}`
     const captureFolder = `${capturedAt.replace(/[:.]/g, '-')}-${platform}`
 
-    return path.join(process.cwd(), 'diagnostics', 'unknown-login-pages', hostname, urlFolder, captureFolder)
+    return path.join(getProjectRoot(), 'diagnostics', 'unknown-login-pages', hostname, urlFolder, captureFolder)
 }
 
-export async function errorDiagnostic(page: Page, error: Error): Promise<void> {
+export async function errorDiagnostic(page: Page, error: Error, options?: ErrorDiagnosticOptions): Promise<boolean> {
+    if (!page || page.isClosed()) {
+        return false
+    }
+
+    const cooldownMs = options?.cooldownMs ?? ERROR_DIAGNOSTIC_COOLDOWN_MS
+    const now = Date.now()
+    if (errorDiagnosticInFlight) {
+        return false
+    }
+    if (cooldownMs > 0 && lastErrorDiagnosticAt > 0 && now - lastErrorDiagnosticAt < cooldownMs) {
+        return false
+    }
+
+    errorDiagnosticInFlight = true
+    lastErrorDiagnosticAt = now
+
     try {
-        const timestamp = formatLocalTimestamp(new Date(), true).replace(/[:. ]/g, '-')
+        const timestamp = formatLocalTimestamp(new Date(now), true).replace(/[:. ]/g, '-')
         const folderName = `error-${timestamp}`
-        const outputDir = path.join(process.cwd(), 'diagnostics', folderName)
-
-        if (!page) {
-            return
-        }
-
-        if (page.isClosed()) {
-            return
-        }
+        const diagnosticsRoot = options?.baseDir ?? path.join(getProjectRoot(), 'diagnostics')
+        const outputDir = path.join(diagnosticsRoot, folderName)
 
         const errorLog = `
 Name: ${error.name}
 Message: ${error.message}
-Timestamp: ${formatLocalTimestamp(new Date(), true)}
+Timestamp: ${formatLocalTimestamp(new Date(now), true)}
 ---------------------------------------------------
 Stack Trace:
 ${error.stack || 'No stack trace available'}
         `.trim()
 
-        const [htmlContent, screenshotBuffer] = await Promise.all([
+        const [htmlResult, screenshotResult] = await Promise.allSettled([
             page.content(),
             page.screenshot({ fullPage: true, type: 'png' })
         ])
 
+        if (htmlResult.status === 'rejected' && screenshotResult.status === 'rejected') {
+            if (
+                page.isClosed() ||
+                isBrowserClosedError(htmlResult.reason) ||
+                isBrowserClosedError(screenshotResult.reason)
+            ) {
+                return false
+            }
+            throw htmlResult.reason
+        }
+
         await fs.mkdir(outputDir, { recursive: true })
 
-        await Promise.all([
-            fs.writeFile(path.join(outputDir, 'dump.html'), htmlContent),
-            fs.writeFile(path.join(outputDir, 'screenshot.png'), screenshotBuffer),
-            fs.writeFile(path.join(outputDir, 'error.txt'), errorLog)
-        ])
+        const writes: Promise<void>[] = [fs.writeFile(path.join(outputDir, 'error.txt'), errorLog)]
+        if (htmlResult.status === 'fulfilled') {
+            writes.push(fs.writeFile(path.join(outputDir, 'dump.html'), htmlResult.value))
+        }
+        if (screenshotResult.status === 'fulfilled') {
+            writes.push(fs.writeFile(path.join(outputDir, 'screenshot.png'), screenshotResult.value))
+        }
 
+        await Promise.all(writes)
         console.log(`Diagnostics saved to: ${outputDir}`)
-    } catch (error) {
-        console.error('Unable to create error diagnostics:', error)
+        return true
+    } catch (err) {
+        if (!page.isClosed() && !isBrowserClosedError(err)) {
+            console.error('Unable to create error diagnostics:', err)
+        }
+        return false
+    } finally {
+        errorDiagnosticInFlight = false
     }
 }
 

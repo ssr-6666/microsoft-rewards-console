@@ -189,9 +189,7 @@ function pointEventSource(title, message) {
             return null
         case 'READ-TO-EARN':
             if (message.startsWith('已阅读第')) return 'read-live'
-            if (message.startsWith('读文赚积分完成') || message.startsWith('未获得积分，停止读文赚积分')) {
-                return 'read-summary'
-            }
+            if (message.startsWith('读文赚积分完成')) return 'read-summary'
             return null
         case 'DAILY-CHECK-IN':
             return message.startsWith('每日签到完成') ? 'checkIn' : null

@@ -161,6 +161,7 @@ export class UserAgentManager {
                 url: URLs.userAgent.chromeVersions,
                 method: 'GET',
                 timeout: UserAgentManager.VERSION_LOOKUP_TIMEOUT_MS,
+                retries: 0,
                 headers: {
                     'Content-Type': 'application/json'
                 }
@@ -189,6 +190,7 @@ export class UserAgentManager {
                 url: URLs.edge.products,
                 method: 'GET',
                 timeout: UserAgentManager.VERSION_LOOKUP_TIMEOUT_MS,
+                retries: 0,
                 headers: {
                     'Content-Type': 'application/json'
                 }

@@ -1,4 +1,4 @@
-import { httpRequest } from '../util/Http'
+import { httpRequest, redactUrlSecrets } from '../util/Http'
 import type { HttpRequestConfig } from '../util/Http'
 import PQueue from 'p-queue'
 import type { WebhookPushPlusConfig } from '../interface/Config'
@@ -29,10 +29,19 @@ export async function sendPushPlus(config: WebhookPushPlusConfig, content: strin
 
     await pushPlusQueue.add(async () => {
         try {
-            await httpRequest(request)
+            const res = await httpRequest<{ code?: number; msg?: string }>(request)
+            const body = res?.data
+            if (body && typeof body === 'object' && typeof body.code === 'number' && body.code !== 200) {
+                console.warn(`[PushPlus] 推送返回业务错误 (code=${body.code}): ${body.msg ?? 'unknown'}`)
+            }
         } catch (err) {
-            const status = (err as { response?: { status?: number } })?.response?.status
+            const status =
+                (err as { response?: { status?: number }; status?: number })?.response?.status ??
+                (err as { status?: number })?.status
             if (status === 429) return
+            console.warn(
+                `[PushPlus] 推送失败: ${redactUrlSecrets(err instanceof Error ? err.message : String(err))}`
+            )
         }
     })
 }

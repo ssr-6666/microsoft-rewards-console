@@ -110,6 +110,85 @@ export function pruneOldLogs(projectRoot = PROJECT_ROOT, retainDays = 14) {
     return removed
 }
 
+function pruneUnknownLoginCaptures(dirPath, cutoff) {
+    let removed = 0
+    let entries
+    try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true })
+    } catch {
+        return 0
+    }
+
+    const subdirs = entries.filter(entry => entry.isDirectory())
+    const hasCaptureFiles = entries.some(
+        entry => entry.isFile() && (entry.name === 'metadata.json' || entry.name === 'page.html' || entry.name === 'screenshot.png')
+    )
+
+    if (hasCaptureFiles && subdirs.length === 0) {
+        try {
+            const stat = fs.statSync(dirPath)
+            if (stat.mtimeMs < cutoff) {
+                fs.rmSync(dirPath, { recursive: true, force: true })
+                return 1
+            }
+        } catch {}
+        return 0
+    }
+
+    for (const sub of subdirs) {
+        const subPath = path.join(dirPath, sub.name)
+        removed += pruneUnknownLoginCaptures(subPath, cutoff)
+        try {
+            if (fs.existsSync(subPath) && fs.readdirSync(subPath).length === 0) {
+                fs.rmdirSync(subPath)
+            }
+        } catch {}
+    }
+
+    return removed
+}
+
+export function pruneOldDiagnostics(projectRoot = PROJECT_ROOT, retainDays = 14, maxErrorDirs = 20) {
+    const diagDir = path.join(projectRoot, 'diagnostics')
+    if (!fs.existsSync(diagDir)) return 0
+    const cutoff = Date.now() - Math.max(1, retainDays) * 24 * 60 * 60 * 1000
+    const limit = Number.isInteger(maxErrorDirs) && maxErrorDirs >= 0 ? maxErrorDirs : 20
+    let removed = 0
+    const keptErrorDirs = []
+
+    try {
+        for (const entry of fs.readdirSync(diagDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue
+            const fullPath = path.join(diagDir, entry.name)
+            if (entry.name.startsWith('error-')) {
+                try {
+                    const stat = fs.statSync(fullPath)
+                    if (stat.mtimeMs < cutoff) {
+                        fs.rmSync(fullPath, { recursive: true, force: true })
+                        removed++
+                    } else {
+                        keptErrorDirs.push({ fullPath, mtimeMs: stat.mtimeMs })
+                    }
+                } catch {}
+            } else if (entry.name === 'unknown-login-pages') {
+                removed += pruneUnknownLoginCaptures(fullPath, cutoff)
+            }
+        }
+    } catch {}
+
+    if (keptErrorDirs.length > limit) {
+        keptErrorDirs.sort((a, b) => b.mtimeMs - a.mtimeMs)
+        for (const item of keptErrorDirs.slice(limit)) {
+            try {
+                fs.rmSync(item.fullPath, { recursive: true, force: true })
+                removed++
+            } catch {}
+        }
+    }
+
+    return removed
+}
+
 export function loadGuardConfig(projectRoot = PROJECT_ROOT) {
     const filePath = path.join(projectRoot, 'guard-config.json')
     if (!fs.existsSync(filePath)) return { ...DEFAULT_GUARD_CONFIG }
@@ -1106,6 +1185,7 @@ async function runCli() {
     process.stderr?.on?.('error', () => {})
     ensureLocalConfigFiles(PROJECT_ROOT)
     const pruned = pruneOldLogs(PROJECT_ROOT, 14)
+    const prunedDiag = pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
 
     const argv = process.argv.slice(2)
     const dryRun = argv.includes('--dry-run')
@@ -1125,6 +1205,9 @@ async function runCli() {
 
     if (pruned > 0) {
         appendGuardLog(`[CLEANUP] 已自动清理 ${pruned} 个超过 14 天的历史日志文件。`)
+    }
+    if (prunedDiag > 0) {
+        appendGuardLog(`[CLEANUP] 已自动清理 ${prunedDiag} 个过期或超额的诊断快照目录。`)
     }
 
     if (!dryRun) {
