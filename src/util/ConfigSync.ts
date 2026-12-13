@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
 
@@ -57,9 +58,24 @@ export function writeConfigAtomic(
             backupPath = undefined // best-effort backup; don't fail the sync over it
         }
     }
-    const tmp = `${targetPath}.${process.pid}.tmp`
+    const tmp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n')
-    fs.renameSync(tmp, targetPath)
+    try {
+        fs.renameSync(tmp, targetPath)
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+            fs.copyFileSync(tmp, targetPath)
+            try {
+                fs.unlinkSync(tmp)
+            } catch {}
+        } else {
+            try {
+                fs.unlinkSync(tmp)
+            } catch {}
+            throw err
+        }
+    }
     return { backupPath }
 }
 

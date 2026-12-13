@@ -15,6 +15,8 @@ import { resolveRunCommand } from '../api/runCommand.js'
 import { getProjectRoot, loadConfigSafe, parseArgs, redactSecrets, stripRedactedSecrets } from '../api/lib.js'
 import {
     todayKey,
+    pruneOldLogs,
+    pruneOldDiagnostics,
     getGuardLogPath,
     getActiveAccounts,
     readRawEnvMap,
@@ -61,6 +63,10 @@ function ensureLocalConfigFiles() {
     }
 }
 ensureLocalConfigFiles()
+try {
+    pruneOldLogs(PROJECT_ROOT, 14)
+    pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
+} catch {}
 
 const cliArgs = parseArgs(process.argv.slice(2), { boolean: ['help'] })
 const HOST = '127.0.0.1'
@@ -299,6 +305,8 @@ const guardTracker = {
             initialPoints: a.initialPoints,
             bySource: a.live.bySource,
             earnable: a.earnable,
+            streakProtection: a.streakProtection,
+            edgeBrowsing: a.edgeBrowsing,
             done: a.success != null,
             success: a.success,
             error: a.error

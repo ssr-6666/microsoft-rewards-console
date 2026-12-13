@@ -720,13 +720,32 @@ function renderOverview() {
         : acc.completedToday
           ? '<span class="pill ok">今日已完成</span>'
           : '<span class="pill warn">待运行</span>';
+      const eb = live?.edgeBrowsing;
+      let edgeHintHtml = '';
+      if (eb && eb.status === 'running') {
+        const covered = eb.scheduledMinutesCovered ?? 0;
+        const target = eb.targetMinutes ?? 30;
+        const rep = eb.reportsTotal ? ` (${eb.reportsCompleted ?? 0}/${eb.reportsTotal})` : '';
+        const rem = eb.estimatedRemainingMinutes != null && eb.estimatedRemainingMinutes > 0
+          ? ` · 约剩 ${Math.ceil(eb.estimatedRemainingMinutes)} 分钟`
+          : '';
+        const prefix = eb.waitingForBackground ? '等待后台 Edge 浏览' : 'Edge 浏览中';
+        edgeHintHtml = `<div style="margin-top:4px;font-size:11px;color:var(--primary)">${escapeHtml(`${prefix} ${covered}/${target}分${rep}${rem}`)}</div>`;
+      } else if (eb && eb.status === 'complete') {
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--ok)">Edge 30分钟浏览已完成</div>';
+      } else if (eb && eb.status === 'partial') {
+        const rep = eb.reportsTotal ? ` (${eb.reportsCompleted ?? 0}/${eb.reportsTotal})` : '';
+        edgeHintHtml = `<div style="margin-top:4px;font-size:11px;color:var(--warn)">${escapeHtml(`Edge 浏览部分完成${rep}`)}</div>`;
+      } else if (eb && eb.status === 'failed') {
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--danger)">Edge 浏览异常结束</div>';
+      }
       const safeEmailAttr = escapeHtml(acc.email);
       return `
         <tr>
           <td><strong>#${slotNum}</strong></td>
           <td>${escapeHtml(acc.email)}</td>
           <td>${escapeHtml(acc.expectedCountry || acc.geoLocale || 'CN')} · ${escapeHtml(formatProxyLabel(acc))}</td>
-          <td>${statusPill}</td>
+          <td>${statusPill}${edgeHintHtml}</td>
           <td>+${gainedText}</td>
           <td>${escapeHtml(balanceText)}</td>
           <td>

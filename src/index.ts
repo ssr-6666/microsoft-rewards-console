@@ -14,9 +14,9 @@ import type { PageSnapshot } from './browser/ReactFunc'
 import { IpcLog, Logger, formatLocalTimestamp } from './logging/Logger'
 import Utils, { isBrowserClosedError } from './util/Utils'
 import { loadAccounts, loadConfig } from './util/Load'
-import { closeSessionStore, loadResolvedRegion, saveResolvedRegion } from './util/SessionStore'
+import { closeSessionStore, loadResolvedRegion, loadSession, saveResolvedRegion } from './util/SessionStore'
 import { checkNodeVersion } from './util/Validator'
-import { normalizeCountry, resolveAccountLocale } from './util/Locale'
+import { fingerprintMatchesLocale, normalizeCountry, resolveAccountLocale } from './util/Locale'
 import type { AccountLocale } from './util/Locale'
 import { configureHumanize, shouldSkipRunToday, waitForQuietHours, markRunSucceeded } from './util/Humanize'
 
@@ -167,6 +167,32 @@ export class MicrosoftRewardsBot {
 
     get currentAccountEmail(): string | null {
         return getCurrentContext().account?.email || null
+    }
+
+    get currentAccount(): Account | null {
+        return getCurrentContext().account ?? null
+    }
+
+    public async getDesktopFingerprint(): Promise<BrowserFingerprintWithHeaders | undefined> {
+        if (this.fingerprintDesktop) return this.fingerprintDesktop
+
+        const account = this.currentAccount
+        if (account?.email && account.saveFingerprint?.desktop) {
+            try {
+                const session = loadSession(this.config.sessionPath, account.email, false)
+                if (session?.fingerprint && fingerprintMatchesLocale(session.fingerprint, this.accountLocale)) {
+                    this.fingerprintDesktop = session.fingerprint
+                    return this.fingerprintDesktop
+                }
+            } catch {}
+        }
+
+        try {
+            this.fingerprintDesktop = await this.browserFactory.generateFingerprint(false)
+            return this.fingerprintDesktop
+        } catch {
+            return this.fingerprint
+        }
     }
 
     async refreshCurrentRewardsContext(reason: string): Promise<boolean> {

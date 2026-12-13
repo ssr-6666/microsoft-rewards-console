@@ -235,10 +235,16 @@ export class EdgeBrowsing extends BaseActivity {
         }
     }
 
-    private async getEdgeProfile(accessToken: string): Promise<AppDashboardData> {
-        const headers = { ...(this.bot.fingerprint?.headers ?? {}) }
+    private async getDesktopHeaders(): Promise<Record<string, string>> {
+        const fp = (await this.bot.getDesktopFingerprint?.()) ?? this.bot.fingerprint
+        const headers = { ...(fp?.headers ?? {}) }
         delete headers['Cookie']
         delete headers['cookie']
+        return headers
+    }
+
+    private async getEdgeProfile(accessToken: string): Promise<AppDashboardData> {
+        const headers = await this.getDesktopHeaders()
 
         const response = await this.bot.http.request<AppDashboardData>({
             url: URLs.platform.edgeProfile,
@@ -689,9 +695,7 @@ export class EdgeBrowsing extends BaseActivity {
 
     private async submitReport(accessToken: string, settings: EdgeBrowsingSettings): Promise<ReportResult> {
         const { header: cookieHeader, names: cookieNames } = this.getPlatformCookieHeader()
-        const headers = { ...(this.bot.fingerprint?.headers ?? {}) }
-        delete headers['Cookie']
-        delete headers['cookie']
+        const headers = await this.getDesktopHeaders()
 
         const response = await this.bot.http.request<EdgeActivityResponse>({
             url: URLs.platform.activities,

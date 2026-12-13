@@ -243,20 +243,22 @@ export default class BrowserUtils {
                     `已修改请求体: isFidoSupported 设为 ${body.isFidoSupported}`
                 )
 
-                route.continue({
-                    postData: JSON.stringify(body),
-                    headers: {
-                        ...request.headers(),
-                        'Content-Type': 'application/json'
-                    }
-                })
+                void route
+                    .continue({
+                        postData: JSON.stringify(body),
+                        headers: {
+                            ...request.headers(),
+                            'Content-Type': 'application/json'
+                        }
+                    })
+                    .catch(() => {})
             } catch (error) {
                 this.bot.logger.debug(
                     this.bot.isMobile,
                     'DISABLE-FIDO',
                     `发生错误: ${error instanceof Error ? error.message : String(error)}`
                 )
-                route.continue()
+                void route.continue().catch(() => {})
             }
         })
     }

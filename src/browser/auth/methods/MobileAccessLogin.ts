@@ -31,7 +31,8 @@ export class MobileAccessLogin {
      */
     async get(email: string): Promise<string> {
         try {
-            let preferBrowserChannel = false
+            const proxy = this.bot.currentAccount?.proxy
+            let preferBrowserChannel = Boolean(proxy?.url?.trim() && !proxy.proxyHttp)
             let lastTokenResponse: TokenResponse | null = null
 
             for (let attempt = 1; attempt <= MobileAccessLogin.MAX_ATTEMPTS; attempt++) {
@@ -184,14 +185,21 @@ export class MobileAccessLogin {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 data: body,
-                timeout: 25000,
-                retries: 2
+                timeout: 12000,
+                retries: 0
             })
 
             const data = response?.data
             if (!data || typeof data !== 'object') return null
             return data
         } catch (error) {
+            const errData = (error as { response?: { data?: unknown } })?.response?.data
+            if (errData && typeof errData === 'object') {
+                const tokenErr = errData as TokenResponse
+                if (tokenErr.error || tokenErr.error_description || tokenErr.access_token) {
+                    return tokenErr
+                }
+            }
             this.bot.logger.debug(
                 this.bot.isMobile,
                 'LOGIN-APP',
