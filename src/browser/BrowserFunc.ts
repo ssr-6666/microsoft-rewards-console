@@ -23,6 +23,8 @@ export default class BrowserFunc {
 
     private botMetricsLoggedPlatforms = new Set<string>()
 
+    private flyoutLoggedPlatforms = new Set<string>()
+
     constructor(bot: MicrosoftRewardsBot) {
         this.bot = bot
     }
@@ -31,12 +33,24 @@ export default class BrowserFunc {
         this.rewardsDeploymentId = ''
         this.useFlyoutDashboardFallback = false
         this.botMetricsLoggedPlatforms.clear()
+        this.flyoutLoggedPlatforms.clear()
     }
 
     async getDashboardData(cookies?: Cookie[]): Promise<DashboardData> {
         const fingerprintHeaders = { ...(this.bot.fingerprint?.headers ?? {}) }
         delete fingerprintHeaders['Cookie']
         delete fingerprintHeaders['cookie']
+
+        // 新版 Next.js Rewards 门户的会话不再授权已废弃的 /api/getuserinfo，直接走 Bing flyout 通道
+        const preferFlyoutForModernPortal = Boolean(this.rewardsDeploymentId || this.bot.reactSnapshot)
+        if (preferFlyoutForModernPortal && !this.useFlyoutDashboardFallback) {
+            this.useFlyoutDashboardFallback = true
+            this.bot.logger.info(
+                this.bot.isMobile,
+                'GET-DASHBOARD-DATA',
+                '检测到新版 Rewards 门户，直接使用 Bing flyout 仪表板接口（跳过已废弃的旧主接口）'
+            )
+        }
 
         if (!this.useFlyoutDashboardFallback) {
             let primaryError: unknown
@@ -57,13 +71,26 @@ export default class BrowserFunc {
 
                     await this.applyResponseCookies(URLs.rewards.userInfoApi, response.headers['set-cookie'])
 
-                    if (response.data?.dashboard) {
+                    if (response.data && typeof response.data === 'object' && response.data.dashboard) {
                         this.logBotDetectionMetrics(response.data)
                         return response.data
                     }
-                    throw new Error('Dashboard data missing from API response')
+
+                    const returnedHtml = typeof response.data === 'string' && /<!doctype|<html/i.test(response.data)
+                    primaryError = new Error(
+                        returnedHtml
+                            ? 'Legacy userInfo API redirected to HTML login page'
+                            : 'Dashboard data missing from API response'
+                    )
+                    if (returnedHtml) break
+                    throw primaryError
                 } catch (error) {
                     primaryError = error
+                    const status =
+                        (error as { status?: number; response?: { status?: number } })?.status ??
+                        (error as { response?: { status?: number } })?.response?.status
+                    if (status === 401 || status === 403) break
+
                     if (attempt === 1) {
                         this.bot.logger.warn(
                             this.bot.isMobile,
@@ -79,7 +106,7 @@ export default class BrowserFunc {
             this.bot.logger.warn(
                 this.bot.isMobile,
                 'GET-DASHBOARD-DATA',
-                `重试后主接口仍不可用，改用 Bing flyout 兜底 | 信息=${this.errorMessage(primaryError)}`
+                `旧主接口不可用，已切换至 Bing flyout 仪表板 | 信息=${this.errorMessage(primaryError)}`
             )
         }
 
@@ -107,11 +134,22 @@ export default class BrowserFunc {
             await this.applyResponseCookies(URLs.bing.rewardsFlyoutUserInfo, response.headers['set-cookie'])
 
             const detection = detectFlyoutBotWarning(response.data)
-            this.bot.logger.warn(
-                this.bot.isMobile,
-                'GET-DASHBOARD-DATA',
-                `使用 Bing flyout 部分仪表板 | 疑似受限=${detection.likelyLimited} | bot标记=${detection.hasBotProfileMarkers} | 活动折叠=${detection.hasCollapsedActivities}`
-            )
+            const platform = this.bot.isMobile ? 'MOBILE' : 'DESKTOP'
+            const firstFlyoutOnPlatform = !this.flyoutLoggedPlatforms.has(platform)
+            this.flyoutLoggedPlatforms.add(platform)
+
+            const hasAnomaly =
+                detection.likelyLimited || detection.hasBotProfileMarkers || detection.hasCollapsedActivities
+            const flyoutMsg = `使用 Bing flyout 仪表板 | 疑似受限=${detection.likelyLimited} | bot标记=${detection.hasBotProfileMarkers} | 活动折叠=${detection.hasCollapsedActivities}`
+
+            if (hasAnomaly) {
+                this.bot.logger.warn(this.bot.isMobile, 'GET-DASHBOARD-DATA', flyoutMsg)
+            } else if (firstFlyoutOnPlatform) {
+                this.bot.logger.info(this.bot.isMobile, 'GET-DASHBOARD-DATA', flyoutMsg)
+            } else {
+                this.bot.logger.debug(this.bot.isMobile, 'GET-DASHBOARD-DATA', flyoutMsg)
+            }
+
             const mappedDashboard = mapFlyoutToDashboard(response.data)
             this.logBotDetectionMetrics(mappedDashboard)
             return mappedDashboard
@@ -119,7 +157,7 @@ export default class BrowserFunc {
             this.bot.logger.error(
                 this.bot.isMobile,
                 'GET-DASHBOARD-DATA',
-                `获取仪表板数据失败（主接口与 Bing flyout 兜底均失败）: ${this.errorMessage(error)}`
+                `获取仪表板数据失败（Bing flyout 通道失败）: ${this.errorMessage(error)}`
             )
             throw error
         }
