@@ -6,12 +6,14 @@ import { BaseActivity } from '../BaseActivity'
 import { BonusTracker } from './BonusTracker'
 import { SearchProgress } from './SearchProgress'
 import { getSearchTargetRatio } from '../../../util/Humanize'
+import { isBrowserClosedError } from '../../../util/Utils'
 import type { SearchTracker } from '../../../interface/Search'
 import type { MissingSearchPoints } from '../../../interface/Points'
 import type { MicrosoftRewardsBot } from '../../../index'
 
 const REFRESH_EVERY = 10
 const MAX_QUERY_ATTEMPTS = 5
+const MAX_CONSECUTIVE_MEASURE_ERRORS = 3
 
 const POINTS_MAX_SEARCHES = 100
 const POINTS_STAGNANT_LIMIT = 10
@@ -107,6 +109,8 @@ export class Search extends BaseActivity {
             await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
             await this.bot.browser.utils.tryDismissAllMessages(page)
 
+            let consecutiveMeasureErrors = 0
+
             while (!tracker.done() && stats.performed < tracker.maxSearches && stats.stagnant < tracker.stagnantLimit) {
                 const query = await queryQueue.next()
                 if (!query) {
@@ -119,7 +123,29 @@ export class Search extends BaseActivity {
                 stats.performed++
 
                 await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-CAPTURE')
-                const gained = await tracker.measure()
+
+                let gained: number
+                try {
+                    gained = await tracker.measure()
+                    consecutiveMeasureErrors = 0
+                } catch (measureError) {
+                    if (isBrowserClosedError(measureError)) {
+                        throw measureError
+                    }
+                    consecutiveMeasureErrors++
+                    const msg = measureError instanceof Error ? measureError.message : String(measureError)
+                    if (consecutiveMeasureErrors >= MAX_CONSECUTIVE_MEASURE_ERRORS) {
+                        throw measureError
+                    }
+                    this.bot.logger.warn(
+                        isMobile,
+                        tracker.context,
+                        `测分接口瞬时异常 (${consecutiveMeasureErrors}/${MAX_CONSECUTIVE_MEASURE_ERRORS})，跳过本轮结算并继续下一次搜索 | ${msg}`
+                    )
+                    await this.bot.utils.wait(2000)
+                    continue
+                }
+
                 if (gained > 0) {
                     stats.stagnant = 0
                     stats.totalGained += gained

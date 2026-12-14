@@ -101,7 +101,7 @@ export default class BrowserFunc {
                     Referer: `${URLs.bing.origin}/`,
                     Origin: URLs.bing.origin
                 },
-                retries: 0
+                retries: 2
             })
 
             await this.applyResponseCookies(URLs.bing.rewardsFlyoutUserInfo, response.headers['set-cookie'])
