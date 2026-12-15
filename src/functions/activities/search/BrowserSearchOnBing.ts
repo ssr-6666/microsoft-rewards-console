@@ -1,6 +1,7 @@
 import type { Page } from 'patchright'
 import { BaseActivity } from '../BaseActivity'
 import { activateSearchOnBing, findSearchOnBingOffer, getSearchOnBingQueries } from './SearchOnBingShared'
+import { submitBingSearchQuery } from './BingSearchInput'
 import { URLs } from '../../../constants/urls'
 
 import type { BasePromotion } from '../../../interface/DashboardData'
@@ -156,17 +157,7 @@ export class SearchOnBing extends BaseActivity {
 
     private async typeSearch(page: Page, query: string) {
         await this.ensureSearchReady(page)
-
-        const selector = '#sb_form_q'
-        const searchBox = page.locator(selector)
-        await searchBox.waitFor({ state: 'visible', timeout: 15000 })
-
         await this.bot.utils.wait(500)
-        await this.bot.browser.utils.ghostClick(page, selector, { clickCount: 3 })
-        await searchBox.fill('')
-
-        await page.keyboard.type(query, { delay: this.bot.utils.randomDelay(45, 90) })
-        await page.keyboard.press('Enter')
-        await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
+        await submitBingSearchQuery(page, query, this.bot, this.bot.isMobile, 'SEARCH-ON-BING-SEARCH')
     }
 }

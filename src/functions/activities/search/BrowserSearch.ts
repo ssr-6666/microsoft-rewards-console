@@ -5,6 +5,7 @@ import { SearchQueryQueue } from '../../SearchQueryQueue'
 import { BaseActivity } from '../BaseActivity'
 import { BonusTracker } from './BonusTracker'
 import { SearchProgress } from './SearchProgress'
+import { submitBingSearchQuery } from './BingSearchInput'
 import { getSearchTargetRatio } from '../../../util/Humanize'
 import { isBrowserClosedError } from '../../../util/Utils'
 import type { SearchTracker } from '../../../interface/Search'
@@ -18,8 +19,7 @@ const MAX_CONSECUTIVE_MEASURE_ERRORS = 3
 const POINTS_MAX_SEARCHES = 100
 const POINTS_STAGNANT_LIMIT = 10
 
-const SEARCH_BOX = '#sb_form_q'
-const RESULT_LINK = '#b_results .b_algo h2'
+const RESULT_LINK = '#b_results .b_algo h2 a, #b_results .b_algo h2, #b_results li.b_algo a'
 
 interface SessionStats {
     totalGained: number
@@ -186,18 +186,11 @@ export class Search extends BaseActivity {
 
         for (let attempt = 1; attempt <= MAX_QUERY_ATTEMPTS; attempt++) {
             try {
-                const searchBox = page.locator(SEARCH_BOX)
-
                 await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'auto' }))
                 await page.keyboard.press('Home')
-                await searchBox.waitFor({ state: 'visible', timeout: 15000 })
-
                 await this.bot.utils.wait(1000)
-                await this.bot.browser.utils.ghostClick(page, SEARCH_BOX, { clickCount: 3 })
-                await searchBox.fill('')
 
-                await page.keyboard.type(query, { delay: this.bot.utils.randomDelay(45, 90) })
-                await page.keyboard.press('Enter')
+                await submitBingSearchQuery(page, query, this.bot, isMobile, 'SEARCH-BING')
                 await this.bot.utils.wait(3000)
 
                 if (this.bot.config.searchSettings.scrollRandomResults) {
@@ -246,8 +239,25 @@ export class Search extends BaseActivity {
 
     private async clickRandomLink(page: Page, isMobile: boolean) {
         try {
+            const firstResult = page.locator(RESULT_LINK).first()
+            const hasVisibleResult = await firstResult
+                .waitFor({ state: 'visible', timeout: 2500 })
+                .then(() => true)
+                .catch(() => false)
+
+            if (!hasVisibleResult) {
+                this.bot.logger.debug(
+                    isMobile,
+                    'SEARCH-RANDOM-CLICK',
+                    '当前搜索结果页未找到可点击的常规结果链接，跳过随机点击'
+                )
+                return
+            }
+
             const searchPageUrl = page.url()
-            await this.bot.browser.utils.ghostClick(page, RESULT_LINK)
+            const clicked = await this.bot.browser.utils.ghostClick(page, RESULT_LINK)
+            if (!clicked) return
+
             await this.bot.utils.wait(this.bot.config.searchSettings.searchResultVisitTime)
 
             if (isMobile) {
