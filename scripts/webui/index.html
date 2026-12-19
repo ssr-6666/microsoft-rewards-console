@@ -1321,8 +1321,14 @@ async function shutdownServer() {
 function classifyLog(entry) {
   const lvl = (entry.level || 'info').toLowerCase();
   const txt = entry.raw || entry.message || '';
-  if (lvl === 'error' || /失败|错误|ERROR|ACCOUNT_LOCKED|\baccount\s+locked\b|账户已被锁定|Fraud_UserWarning/i.test(txt)) return 'error';
-  if (lvl === 'warn' || /警告|WARN|拦截|跳过/i.test(txt)) return 'warn';
+  const isRiskAlert = /ACCOUNT_LOCKED|\baccount\s+locked\b|账户已被锁定|Fraud_UserWarning/i.test(txt);
+  if (lvl === 'error' || isRiskAlert) return 'error';
+  if (lvl === 'warn') return 'warn';
+  const isStructured = entry.parsed === true || /^\[[^\]]+\]\s+\[[^\]]+\]\s+\[(INFO|WARN|ERROR|DEBUG)\]/.test(txt);
+  if (!isStructured) {
+    if (/失败|错误|\bERROR\b/i.test(txt)) return 'error';
+    if (/警告|\bWARN\b|拦截/i.test(txt)) return 'warn';
+  }
   if (/成功|SUCCESS|pointsGained|获得积分=|通过/i.test(txt)) return 'ok';
   return 'info';
 }
