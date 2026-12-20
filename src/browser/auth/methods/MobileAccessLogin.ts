@@ -32,7 +32,9 @@ export class MobileAccessLogin {
     async get(email: string): Promise<string> {
         try {
             const proxy = this.bot.currentAccount?.proxy
-            let preferBrowserChannel = Boolean(proxy?.url?.trim() && !proxy.proxyHttp)
+            const proxyOnlyBrowser = Boolean(proxy?.url?.trim() && !proxy.proxyHttp)
+            let preferBrowserChannel = proxyOnlyBrowser
+            const allowHttpFallback = !proxyOnlyBrowser
             let lastTokenResponse: TokenResponse | null = null
 
             for (let attempt = 1; attempt <= MobileAccessLogin.MAX_ATTEMPTS; attempt++) {
@@ -65,7 +67,7 @@ export class MobileAccessLogin {
 
                 this.bot.logger.debug(this.bot.isMobile, 'LOGIN-APP', '已解析OAuth代码，正在交换访问令牌')
                 const payload = this.buildTokenPayload(code)
-                const result = await this.exchangeWithFallback(payload, preferBrowserChannel)
+                const result = await this.exchangeWithFallback(payload, preferBrowserChannel, allowHttpFallback)
                 lastTokenResponse = result.response
                 if (result.httpChannelFailed) {
                     preferBrowserChannel = true
@@ -142,11 +144,12 @@ export class MobileAccessLogin {
 
     private async exchangeWithFallback(
         body: string,
-        preferBrowserChannel: boolean
+        preferBrowserChannel: boolean,
+        allowHttpFallback: boolean
     ): Promise<{ response: TokenResponse | null; httpChannelFailed: boolean }> {
         if (preferBrowserChannel) {
             const browserRes = await this.exchangeCodeViaBrowser(body)
-            if (browserRes?.access_token || browserRes?.error === 'invalid_grant') {
+            if (browserRes?.access_token || browserRes?.error === 'invalid_grant' || !allowHttpFallback) {
                 return { response: browserRes, httpChannelFailed: false }
             }
 

@@ -730,7 +730,7 @@ export default class ReactFunc {
 
                 const pointsMatch = region.match(/\["\+","([\d,]+)"\]/)
                 const points = pointsMatch ? Number(pointsMatch[1]!.replace(/,/g, '')) : 0
-                const taskM = region.match(/(\d+)\s*\/\s*(\d+)\s*(?:tasks?|个任务|项任务)/i)
+                const taskM = region.match(/(\d+)\s*\/\s*(\d+)\s*(?:tasks?|[个個]任[务務]|[项項]任[务務])/i)
                 const complete = !!taskM && Number(taskM[1]) >= Number(taskM[2]!) && Number(taskM[2]) > 0
 
                 // First wins for title/points

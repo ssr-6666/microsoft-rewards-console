@@ -58,6 +58,8 @@ interface ActivationTarget extends ParsedOffer {
 }
 
 export class EdgeBrowsing extends BaseActivity {
+    private lockedDesktopHeaders: Record<string, string> | null = null
+
     public async run(data: DashboardData, signal?: AbortSignal): Promise<void> {
         const accessToken = this.bot.accessToken
         if (!accessToken) {
@@ -65,6 +67,7 @@ export class EdgeBrowsing extends BaseActivity {
             return
         }
 
+        this.lockedDesktopHeaders = null
         try {
             let profile = await this.getEdgeProfile(accessToken)
             if (signal?.aborted) return
@@ -232,15 +235,22 @@ export class EdgeBrowsing extends BaseActivity {
                     error instanceof Error ? error.message : String(error)
                 }`
             )
+        } finally {
+            this.lockedDesktopHeaders = null
         }
     }
 
     private async getDesktopHeaders(): Promise<Record<string, string>> {
+        if (this.lockedDesktopHeaders) {
+            return { ...this.lockedDesktopHeaders }
+        }
+
         const fp = (await this.bot.getDesktopFingerprint?.()) ?? this.bot.fingerprint
         const headers = { ...(fp?.headers ?? {}) }
         delete headers['Cookie']
         delete headers['cookie']
-        return headers
+        this.lockedDesktopHeaders = headers
+        return { ...headers }
     }
 
     private async getEdgeProfile(accessToken: string): Promise<AppDashboardData> {
@@ -747,35 +757,40 @@ export class EdgeBrowsing extends BaseActivity {
         const target = new URL(URLs.platform.activities)
         const allowedNames = new Set(['MUID', 'MC1'])
         const now = Date.now() / 1000
-        const cookiesByName = new Map<string, Cookie>()
 
-        const validCookies = this.bot.cookies.mobile
-            .filter(cookie => {
-                if (!allowedNames.has(cookie.name)) return false
-                if (cookie.expires !== -1 && cookie.expires <= now) return false
-                if (cookie.secure && target.protocol !== 'https:') return false
+        const collectValidCookies = (source?: Cookie[]): Cookie[] => {
+            if (!Array.isArray(source) || source.length === 0) return []
+            const cookiesByName = new Map<string, Cookie>()
+            const validCookies = source
+                .filter(cookie => {
+                    if (!allowedNames.has(cookie.name)) return false
+                    if (cookie.expires !== -1 && cookie.expires <= now) return false
+                    if (cookie.secure && target.protocol !== 'https:') return false
 
-                const domain = cookie.domain.replace(/^\./, '').toLowerCase()
-                if (target.hostname !== domain && !target.hostname.endsWith(`.${domain}`)) return false
+                    const domain = cookie.domain.replace(/^\./, '').toLowerCase()
+                    if (target.hostname !== domain && !target.hostname.endsWith(`.${domain}`)) return false
 
-                const cookiePath = cookie.path || '/'
-                if (!target.pathname.startsWith(cookiePath)) return false
-                if (
-                    target.pathname.length > cookiePath.length &&
-                    !cookiePath.endsWith('/') &&
-                    target.pathname.charAt(cookiePath.length) !== '/'
-                )
-                    return false
+                    const cookiePath = cookie.path || '/'
+                    if (!target.pathname.startsWith(cookiePath)) return false
+                    if (
+                        target.pathname.length > cookiePath.length &&
+                        !cookiePath.endsWith('/') &&
+                        target.pathname.charAt(cookiePath.length) !== '/'
+                    )
+                        return false
 
-                return true
-            })
-            .sort((a, b) => (b.path?.length ?? 0) - (a.path?.length ?? 0) || b.domain.length - a.domain.length)
+                    return true
+                })
+                .sort((a, b) => (b.path?.length ?? 0) - (a.path?.length ?? 0) || b.domain.length - a.domain.length)
 
-        for (const cookie of validCookies) {
-            if (!cookiesByName.has(cookie.name)) cookiesByName.set(cookie.name, cookie)
+            for (const cookie of validCookies) {
+                if (!cookiesByName.has(cookie.name)) cookiesByName.set(cookie.name, cookie)
+            }
+            return [...cookiesByName.values()]
         }
 
-        const cookies = [...cookiesByName.values()]
+        const desktopCookies = collectValidCookies(this.bot.cookies.desktop)
+        const cookies = desktopCookies.length > 0 ? desktopCookies : collectValidCookies(this.bot.cookies.mobile)
         return {
             header: cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; '),
             names: cookies.map(cookie => cookie.name)

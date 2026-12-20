@@ -177,6 +177,10 @@ pm.on('exit', lastExit => {
     } catch {}
     currentConsoleRunAccounts = []
     releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+    try {
+        pruneOldLogs(PROJECT_ROOT, 14)
+        pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
+    } catch {}
     broadcastSse('status', getEffectiveStatusPayload('console-exit'))
 })
 

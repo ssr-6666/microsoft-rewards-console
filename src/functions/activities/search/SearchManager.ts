@@ -1,6 +1,7 @@
 import { MicrosoftRewardsBot, executionContext } from '../../../index'
 import type { Account } from '../../../interface/Account'
 import { URLs } from '../../../constants/urls'
+import { isBrowserClosedError } from '../../../util/Utils'
 import { SearchProgress, type SearchQuota } from './SearchProgress'
 
 interface SearchPlan {
@@ -76,6 +77,7 @@ export class SearchManager {
                     'SEARCH-MANAGER',
                     `${platform} 搜索失败 | ${error instanceof Error ? error.message : String(error)}`
                 )
+                if (isBrowserClosedError(error)) throw error
                 return 0
             }
         })
@@ -93,6 +95,7 @@ export class SearchManager {
                     'SEARCH-MANAGER',
                     `奖励搜索失败 | ${error instanceof Error ? error.message : String(error)}`
                 )
+                if (isBrowserClosedError(error)) throw error
                 return 0
             } finally {
                 if (!this.bot.mainMobilePage.isClosed()) {

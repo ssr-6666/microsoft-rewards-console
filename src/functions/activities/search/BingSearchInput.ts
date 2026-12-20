@@ -21,10 +21,27 @@ function isSearchNavigated(currentUrl: string, previousUrl: string, expectedQuer
     try {
         const cur = new URL(currentUrl)
         if (!cur.pathname.toLowerCase().startsWith('/search')) return false
-        if (currentUrl !== previousUrl) return true
 
-        const q = (cur.searchParams.get('q') ?? '').trim()
-        return q.length > 0 && q.toLowerCase() === expectedQuery.toLowerCase()
+        const curQ = normalizeQuery(cur.searchParams.get('q') ?? '').toLowerCase()
+        const targetQ = normalizeQuery(expectedQuery).toLowerCase()
+
+        let prevIsSearch = false
+        let prevQ = ''
+        try {
+            const prev = new URL(previousUrl)
+            prevIsSearch = prev.pathname.toLowerCase().startsWith('/search')
+            prevQ = normalizeQuery(prev.searchParams.get('q') ?? '').toLowerCase()
+        } catch {}
+
+        if (!prevIsSearch) {
+            return curQ.length > 0 || currentUrl !== previousUrl
+        }
+
+        if (!curQ) return false
+        if (prevQ !== targetQ) {
+            return curQ !== prevQ
+        }
+        return currentUrl !== previousUrl && curQ === targetQ
     } catch {
         return false
     }
@@ -115,7 +132,7 @@ export async function submitBingSearchQuery(
     })
 
     const typedValue = await searchBox.inputValue().catch(() => '')
-    if (!typedValue.trim()) {
+    if (normalizeQuery(typedValue).toLowerCase() !== query.toLowerCase()) {
         await searchBox.fill(query)
     }
 
@@ -128,19 +145,31 @@ export async function submitBingSearchQuery(
         return 'enter'
     }
 
-    // 2. 若首页拦截了 Enter（如新版 textarea 或下拉面板），回退点击搜索按钮或提交表单
+    // 2. 若首页拦截了 Enter（如新版 textarea 或下拉面板），先复查是否已慢速跳转，再回退点击搜索按钮或提交表单
+    if (isSearchNavigated(page.url(), beforeUrl, query)) {
+        await page.waitForLoadState('domcontentloaded', { timeout: 4000 }).catch(() => {})
+        await page.locator('#b_results').first().waitFor({ state: 'visible', timeout: 4000 }).catch(() => {})
+        return 'enter'
+    }
+
     const submitted = await tryFormOrButtonSubmit(page)
-    if (submitted && (await waitForSearchNavigation(page, beforeUrl, query, 4500))) {
+    if (await waitForSearchNavigation(page, beforeUrl, query, submitted ? 4500 : 1200)) {
         bot.logger.debug(
             isMobile,
             logContext,
             `回车未触发跳转，已通过表单按钮提交搜索 | 查询="${query}"`
         )
         await page.locator('#b_results').first().waitFor({ state: 'visible', timeout: 4000 }).catch(() => {})
-        return 'form'
+        return submitted ? 'form' : 'enter'
     }
 
-    // 3. 终极兜底：直接导航至当前 Bing 域名的搜索结果页，避免停留在首页原地空转
+    // 3. 终极兜底前最后复查一次 URL，避免打断慢网络下刚刚完成的真实导航
+    if (isSearchNavigated(page.url(), beforeUrl, query)) {
+        await page.waitForLoadState('domcontentloaded', { timeout: 4000 }).catch(() => {})
+        await page.locator('#b_results').first().waitFor({ state: 'visible', timeout: 4000 }).catch(() => {})
+        return submitted ? 'form' : 'enter'
+    }
+
     const fallbackUrl = buildFallbackSearchUrl(beforeUrl, query)
     bot.logger.debug(
         isMobile,

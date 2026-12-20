@@ -351,7 +351,7 @@ function applyEdgeBrowsing(state, entry) {
         previous.reportsRemaining = previous.reportsTotal
         previous.scheduledMinutesCovered = 0
         previous.estimatedRemainingMinutes = numericField(message, 'estimatedDurationMinutes')
-        previous.waitingForBackground = false
+        previous.waitingForBackground = Boolean(previous.waitingForBackground)
     } else if (message.startsWith('Edge 浏览进度')) {
         previous.status = 'running'
     } else if (message.startsWith('已提交 Edge 浏览报告')) {
@@ -472,6 +472,7 @@ export function applyLogToRunState(state, entry) {
                     acc.geoLocale = m[2].trim()
                     acc.locale = m[3] || null
                     acc.cachedRegion = m[4] || null
+                    if (acc.edgeBrowsing) acc.edgeBrowsing.waitingForBackground = false
                 }
                 state.currentEmail = acc ? acc.email : m[1]
                 if (entry.user) {

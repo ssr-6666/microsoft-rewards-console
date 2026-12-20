@@ -732,13 +732,27 @@ function renderOverview() {
           : '';
         const prefix = eb.waitingForBackground ? '等待后台 Edge 浏览' : 'Edge 浏览中';
         edgeHintHtml = `<div style="margin-top:4px;font-size:11px;color:var(--primary)">${escapeHtml(`${prefix} ${covered}/${target}分${rep}${rem}`)}</div>`;
+      } else if (eb && eb.status === 'pending' && eb.waitingForBackground) {
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--primary)">等待后台 Edge 浏览启动…</div>';
       } else if (eb && eb.status === 'complete') {
         edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--ok)">Edge 30分钟浏览已完成</div>';
       } else if (eb && eb.status === 'partial') {
         const rep = eb.reportsTotal ? ` (${eb.reportsCompleted ?? 0}/${eb.reportsTotal})` : '';
         edgeHintHtml = `<div style="margin-top:4px;font-size:11px;color:var(--warn)">${escapeHtml(`Edge 浏览部分完成${rep}`)}</div>`;
+      } else if (eb && eb.status === 'skipped') {
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--muted)">Edge 浏览已跳过</div>';
+      } else if (eb && eb.status === 'cancelled') {
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--muted)">Edge 浏览已取消</div>';
       } else if (eb && eb.status === 'failed') {
         edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--danger)">Edge 浏览异常结束</div>';
+      }
+      const sp = live?.streakProtection;
+      let streakHintHtml = '';
+      if (sp && (sp.enabled !== null || sp.remainingDays !== null)) {
+        const spState = sp.enabled === true ? '已开启' : sp.enabled === false ? '未开启' : '未知';
+        const spDays = sp.remainingDays != null ? ` · 剩 ${sp.remainingDays} 天` : '';
+        const spColor = sp.enabled === true ? 'var(--ok)' : 'var(--muted)';
+        streakHintHtml = `<div style="margin-top:2px;font-size:11px;color:${spColor}">${escapeHtml(`连击保护：${spState}${spDays}`)}</div>`;
       }
       const safeEmailAttr = escapeHtml(acc.email);
       return `
@@ -746,7 +760,7 @@ function renderOverview() {
           <td><strong>#${slotNum}</strong></td>
           <td>${escapeHtml(acc.email)}</td>
           <td>${escapeHtml(acc.expectedCountry || acc.geoLocale || 'CN')} · ${escapeHtml(formatProxyLabel(acc))}</td>
-          <td>${statusPill}${edgeHintHtml}</td>
+          <td>${statusPill}${edgeHintHtml}${streakHintHtml}</td>
           <td>+${gainedText}</td>
           <td>${escapeHtml(balanceText)}</td>
           <td>

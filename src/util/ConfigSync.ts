@@ -59,22 +59,26 @@ export function writeConfigAtomic(
         }
     }
     const tmp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n')
     try {
-        fs.renameSync(tmp, targetPath)
-    } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code
-        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
-            fs.copyFileSync(tmp, targetPath)
-            try {
-                fs.unlinkSync(tmp)
-            } catch {}
-        } else {
-            try {
-                fs.unlinkSync(tmp)
-            } catch {}
-            throw err
+        fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n')
+        try {
+            fs.renameSync(tmp, targetPath)
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code
+            if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+                fs.copyFileSync(tmp, targetPath)
+                try {
+                    fs.unlinkSync(tmp)
+                } catch {}
+            } else {
+                throw err
+            }
         }
+    } catch (err) {
+        try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+        } catch {}
+        throw err
     }
     return { backupPath }
 }

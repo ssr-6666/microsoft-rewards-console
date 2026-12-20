@@ -172,6 +172,7 @@ export class Search extends BaseActivity {
                 tracker.context,
                 `搜索会话出错 | ${error instanceof Error ? error.message : String(error)}`
             )
+            if (isBrowserClosedError(error)) throw error
             return stats
         }
     }
@@ -211,6 +212,7 @@ export class Search extends BaseActivity {
 
                 return
             } catch (error) {
+                if (isBrowserClosedError(error)) throw error
                 this.bot.logger.warn(
                     isMobile,
                     'SEARCH-BING',
