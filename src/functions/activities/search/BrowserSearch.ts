@@ -7,6 +7,7 @@ import { BonusTracker } from './BonusTracker'
 import { SearchProgress } from './SearchProgress'
 import { submitBingSearchQuery } from './BingSearchInput'
 import { getSearchTargetRatio } from '../../../util/Humanize'
+import { errorDiagnostic } from '../../../util/ErrorDiagnostic'
 import { isBrowserClosedError } from '../../../util/Utils'
 import type { SearchTracker } from '../../../interface/Search'
 import type { MissingSearchPoints } from '../../../interface/Points'
@@ -15,16 +16,38 @@ import type { MicrosoftRewardsBot } from '../../../index'
 const REFRESH_EVERY = 10
 const MAX_QUERY_ATTEMPTS = 5
 const MAX_CONSECUTIVE_MEASURE_ERRORS = 3
+const STAGNANT_DIAG_THRESHOLD = 3
+const MAX_SESSION_RECOVERIES = 1
 
 const POINTS_MAX_SEARCHES = 100
 const POINTS_STAGNANT_LIMIT = 10
 
 const RESULT_LINK = '#b_results .b_algo h2 a, #b_results .b_algo h2, #b_results li.b_algo a'
+const CHALLENGE_PATTERN =
+    /turnstile|cf-challenge|captcha|verify you are human|are you a robot|unusual traffic|人机验证|安全验证|异常流量|请完成验证/i
+
+type BingSubmitMethod = 'enter' | 'form' | 'fallback-url'
 
 interface SessionStats {
     totalGained: number
     performed: number
     stagnant: number
+}
+
+interface SearchPageDiagnostic {
+    submitMethod: BingSubmitMethod
+    hostPath: string
+    isSearchPath: boolean
+    hasQueryParam: boolean
+    title: string
+    signedIn: boolean
+    signInVisible: boolean
+    resultCount: number
+    challenge: boolean
+    hasU: boolean
+    hasMuid: boolean
+    hasRwBf: boolean
+    likelyCause: string
 }
 
 export class Search extends BaseActivity {
@@ -43,6 +66,12 @@ export class Search extends BaseActivity {
                     isMobile,
                     tracker.context,
                     `已达 ${tracker.maxSearches} 次搜索上限但积分仍有缺口 | ${tracker.progress()}`
+                )
+            } else if (stats.totalGained === 0 && stats.stagnant >= tracker.stagnantLimit && !tracker.done()) {
+                this.bot.logger.warn(
+                    isMobile,
+                    tracker.context,
+                    `连续 ${stats.stagnant} 次搜索均未获得积分（${tracker.progress()}），大概率触发微软搜索冷却或隐性限流；建议间隔 4~6 小时后再单跑补刷`
                 )
             }
 
@@ -110,6 +139,9 @@ export class Search extends BaseActivity {
             await this.bot.browser.utils.tryDismissAllMessages(page)
 
             let consecutiveMeasureErrors = 0
+            let diagLoggedInStreak = false
+            let sessionRecoveryCount = 0
+            let diagnosticSnapshotCaptured = false
 
             while (!tracker.done() && stats.performed < tracker.maxSearches && stats.stagnant < tracker.stagnantLimit) {
                 const query = await queryQueue.next()
@@ -119,7 +151,7 @@ export class Search extends BaseActivity {
                 }
 
                 await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-SEED', true)
-                await this.bingSearch(page, query, isMobile)
+                const submitMethod = await this.bingSearch(page, query, isMobile)
                 stats.performed++
 
                 await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-CAPTURE')
@@ -148,6 +180,7 @@ export class Search extends BaseActivity {
 
                 if (gained > 0) {
                     stats.stagnant = 0
+                    diagLoggedInStreak = false
                     stats.totalGained += gained
                     this.bot.logger.info(
                         isMobile,
@@ -162,6 +195,76 @@ export class Search extends BaseActivity {
                         tracker.context,
                         `未获得积分 ${stats.stagnant}/${tracker.stagnantLimit} | 查询="${query}" | ${tracker.progress()}`
                     )
+
+                    if (stats.stagnant === STAGNANT_DIAG_THRESHOLD && !diagLoggedInStreak) {
+                        diagLoggedInStreak = true
+                        const diag = await this.inspectSearchPage(page, submitMethod, isMobile)
+                        this.bot.logger.warn(
+                            isMobile,
+                            'SEARCH-DIAG',
+                            `连续 ${stats.stagnant} 次未获得积分自检 | 疑似原因=${diag.likelyCause}` +
+                                ` | submit=${diag.submitMethod} | url=${diag.hostPath}(q=${diag.hasQueryParam})` +
+                                ` | signedIn=${diag.signedIn} | signInVisible=${diag.signInVisible}` +
+                                ` | results=${diag.resultCount} | challenge=${diag.challenge}` +
+                                ` | cookies(_U/${diag.hasU ? '1' : '0'},MUID/${diag.hasMuid ? '1' : '0'},_RwBf/${diag.hasRwBf ? '1' : '0'})` +
+                                ` | title="${diag.title}"`
+                        )
+
+                        const needsReauth =
+                            !diag.challenge && (diag.signInVisible || !diag.hasU || (!isMobile && !diag.signedIn))
+                        let recovered = false
+
+                        if (
+                            needsReauth &&
+                            sessionRecoveryCount < MAX_SESSION_RECOVERIES &&
+                            typeof this.bot.refreshBingSession === 'function'
+                        ) {
+                            sessionRecoveryCount++
+                            this.bot.logger.warn(
+                                isMobile,
+                                'SEARCH-DIAG',
+                                `检测到必应搜索页疑似掉登录，尝试自动重新验证 Bing 会话 (${sessionRecoveryCount}/${MAX_SESSION_RECOVERIES})`
+                            )
+                            try {
+                                recovered = await this.bot.refreshBingSession(page)
+                                if (recovered) {
+                                    await page.goto(URLs.bing.origin)
+                                    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
+                                    await this.bot.browser.utils.tryDismissAllMessages(page)
+                                    stats.stagnant = 0
+                                    diagLoggedInStreak = false
+                                    this.bot.logger.info(
+                                        isMobile,
+                                        'SEARCH-DIAG',
+                                        'Bing 会话自动重验完成，已重置无分计数并继续搜索',
+                                        'green'
+                                    )
+                                }
+                            } catch (recoveryError) {
+                                if (isBrowserClosedError(recoveryError)) throw recoveryError
+                                this.bot.logger.warn(
+                                    isMobile,
+                                    'SEARCH-DIAG',
+                                    `Bing 会话自动重验失败 | ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`
+                                )
+                            }
+                        }
+
+                        const hasAbnormalPage =
+                            diag.challenge ||
+                            !diag.isSearchPath ||
+                            !diag.hasQueryParam ||
+                            diag.resultCount === 0 ||
+                            (needsReauth && !recovered)
+
+                        if (hasAbnormalPage && !diagnosticSnapshotCaptured && this.bot.config.errorDiagnostics) {
+                            diagnosticSnapshotCaptured = true
+                            await errorDiagnostic(
+                                page,
+                                new Error(`Search stagnant diagnostic: ${diag.likelyCause}`)
+                            ).catch(() => {})
+                        }
+                    }
                 }
             }
 
@@ -176,7 +279,123 @@ export class Search extends BaseActivity {
             return stats
         }
     }
-    private async bingSearch(page: Page, query: string, isMobile: boolean): Promise<void> {
+
+    private async inspectSearchPage(
+        page: Page,
+        submitMethod: BingSubmitMethod,
+        isMobile: boolean
+    ): Promise<SearchPageDiagnostic> {
+        let hostPath: string
+        let isSearchPath = false
+        let hasQueryParam = false
+
+        try {
+            const rawUrl = page.url()
+            const parsed = new URL(rawUrl)
+            hostPath = `${parsed.hostname}${parsed.pathname}`
+            isSearchPath = parsed.pathname.toLowerCase().startsWith('/search')
+            hasQueryParam = Boolean(parsed.searchParams.get('q')?.trim())
+        } catch {
+            hostPath = String(page.url?.() ?? 'unknown').slice(0, 80)
+        }
+
+        let title = ''
+        let signedIn = false
+        let signInVisible = false
+        let resultCount = 0
+        let challenge = false
+
+        try {
+            const domInfo = await page.evaluate(() => {
+                const isVisible = (el: Element | null): boolean => {
+                    if (!el) return false
+                    const style = window.getComputedStyle(el)
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                        return false
+                    }
+                    const rect = el.getBoundingClientRect()
+                    return rect.width > 0 || rect.height > 0
+                }
+
+                const signInEl = document.querySelector('#id_s, a#id_l[href*="/fd/auth/signin"]')
+                const signInVisibleNow = isVisible(signInEl)
+                const profileEl = document.querySelector('#id_n, #hb_n')
+                const profileText = (profileEl?.textContent ?? '').trim()
+                const avatarEl = document.querySelector('#id_p[src], #id_p[data-src]')
+                const signedInNow =
+                    !signInVisibleNow && ((isVisible(profileEl) && profileText.length > 0) || Boolean(avatarEl))
+
+                const results = document.querySelectorAll('#b_results .b_algo, #b_results li.b_algo').length
+                const bodySample = (document.body?.innerText ?? '').slice(0, 1500)
+                const iframeSrcs = [...document.querySelectorAll('iframe')]
+                    .map(frame => frame.getAttribute('src') ?? '')
+                    .join(' ')
+
+                return {
+                    title: (document.title ?? '').trim().slice(0, 60),
+                    signedIn: signedInNow,
+                    signInVisible: signInVisibleNow,
+                    resultCount: results,
+                    challengeSample: `${document.title ?? ''} ${bodySample} ${iframeSrcs}`
+                }
+            })
+
+            title = domInfo.title
+            signedIn = domInfo.signedIn
+            signInVisible = domInfo.signInVisible
+            resultCount = domInfo.resultCount
+            challenge = CHALLENGE_PATTERN.test(domInfo.challengeSample)
+        } catch (error) {
+            if (isBrowserClosedError(error)) throw error
+        }
+
+        let hasU = false
+        let hasMuid = false
+        let hasRwBf = false
+        try {
+            const ctx = page.context?.()
+            if (ctx && typeof ctx.cookies === 'function') {
+                const now = Date.now() / 1000
+                const bingCookies = (await ctx.cookies()).filter(
+                    c => c.domain.toLowerCase().includes('bing.com') && (c.expires === -1 || c.expires > now)
+                )
+                hasU = bingCookies.some(c => c.name === '_U' && Boolean(c.value))
+                hasMuid = bingCookies.some(c => c.name === 'MUID' && Boolean(c.value))
+                hasRwBf = bingCookies.some(c => c.name === '_RwBf' && Boolean(c.value))
+            }
+        } catch (error) {
+            if (isBrowserClosedError(error)) throw error
+        }
+
+        let likelyCause = '页面与登录态均正常，大概率触发微软搜索冷却/隐性限流'
+        if (challenge) {
+            likelyCause = '命中必应人机验证或异常流量拦截页'
+        } else if (signInVisible || !hasU || (!isMobile && !signedIn)) {
+            likelyCause = '必应搜索页未登录或登录态丢失'
+        } else if (!isSearchPath || !hasQueryParam) {
+            likelyCause = '未停留在有效搜索结果页'
+        } else if (resultCount === 0) {
+            likelyCause = '搜索结果页未渲染常规结果（疑似空页或风控拦截页）'
+        }
+
+        return {
+            submitMethod,
+            hostPath,
+            isSearchPath,
+            hasQueryParam,
+            title,
+            signedIn,
+            signInVisible,
+            resultCount,
+            challenge,
+            hasU,
+            hasMuid,
+            hasRwBf,
+            likelyCause
+        }
+    }
+
+    private async bingSearch(page: Page, query: string, isMobile: boolean): Promise<BingSubmitMethod> {
         this.searchCount++
 
         if (this.searchCount % REFRESH_EVERY === 0) {
@@ -191,7 +410,7 @@ export class Search extends BaseActivity {
                 await page.keyboard.press('Home')
                 await this.bot.utils.wait(1000)
 
-                await submitBingSearchQuery(page, query, this.bot, isMobile, 'SEARCH-BING')
+                const submitMethod = await submitBingSearchQuery(page, query, this.bot, isMobile, 'SEARCH-BING')
                 await this.bot.utils.wait(3000)
 
                 if (this.bot.config.searchSettings.scrollRandomResults) {
@@ -210,7 +429,7 @@ export class Search extends BaseActivity {
                     )
                 )
 
-                return
+                return submitMethod
             } catch (error) {
                 if (isBrowserClosedError(error)) throw error
                 this.bot.logger.warn(
@@ -222,6 +441,8 @@ export class Search extends BaseActivity {
                 await this.bot.utils.wait(2000)
             }
         }
+
+        return 'fallback-url'
     }
 
     private async randomScroll(page: Page, isMobile: boolean) {

@@ -195,6 +195,14 @@ export class MicrosoftRewardsBot {
         }
     }
 
+    public async refreshBingSession(page: Page): Promise<boolean> {
+        const account = this.currentAccount
+        if (!account?.email || !page || page.isClosed()) return false
+        await this.login.verifyBingSession(page, account)
+        await this.browser.func.synchronizeActiveBrowserCookies('SEARCH-BING-REAUTH')
+        return true
+    }
+
     async refreshCurrentRewardsContext(reason: string): Promise<boolean> {
         const context = getCurrentContext()
         const account = context.account

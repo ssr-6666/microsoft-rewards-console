@@ -1046,7 +1046,28 @@ export class Login {
 
                     const signedIn = await page
                         .waitForSelector(this.selectors.bingProfile, { timeout: 3000 })
-                        .then(() => true)
+                        .then(async () => {
+                            const status = await page
+                                .evaluate(() => {
+                                    const isVisible = (el: Element | null): boolean => {
+                                        if (!el) return false
+                                        const style = window.getComputedStyle(el)
+                                        if (
+                                            style.display === 'none' ||
+                                            style.visibility === 'hidden' ||
+                                            style.opacity === '0'
+                                        ) {
+                                            return false
+                                        }
+                                        const rect = el.getBoundingClientRect()
+                                        return rect.width > 0 || rect.height > 0
+                                    }
+                                    const signInEl = document.querySelector('#id_s')
+                                    return { signInVisible: isVisible(signInEl) }
+                                })
+                                .catch(() => ({ signInVisible: false }))
+                            return !status.signInVisible
+                        })
                         .catch(() => false)
 
                     this.bot.logger.debug(this.bot.isMobile, 'LOGIN-BING', `找到个人资料元素: ${signedIn}`)

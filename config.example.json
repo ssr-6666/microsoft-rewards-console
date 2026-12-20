@@ -39,7 +39,7 @@
     "runOnZeroPoints": false,
     "maxBonusSearches": 110,
     "parallelSearching": false,
-    "clusterSearch": true,
+    "clusterSearch": false,
     "queryEngines": [
       "china",
       "local"
