@@ -157,6 +157,12 @@ class Browser {
                         `Cookie数=${session.storageState.cookies.length} | origins=${session.storageState.origins.length} | 已保存分钟数=${ageMinutes}` +
                         (session.expiredCookiesRemoved
                             ? ` | 已清除过期Cookie=${session.expiredCookiesRemoved}`
+                            : '') +
+                        (session.nonEssentialCookiesRemoved
+                            ? ` | 已清理非必要外站Cookie=${session.nonEssentialCookiesRemoved}`
+                            : '') +
+                        (session.nonEssentialOriginsRemoved
+                            ? ` | 已清理非必要origins=${session.nonEssentialOriginsRemoved}`
                             : '')
                 )
             } else {

@@ -10,7 +10,7 @@ import { ProcessManager } from '../api/processManager.js'
 import { parseLogLine, createRunState, applyLogToRunState, summarizeRunState } from '../api/logParser.js'
 import { ACCOUNT_FIELDS, upsertAccount, deleteAccount, readEnvLines } from '../api/envEditor.js'
 import { validateConfig, deepMerge, readConfig, writeConfigAtomic } from '../api/configEditor.js'
-import { listStoredSessions, deleteStoredSessions } from '../api/sessionStore.js'
+import { listStoredSessions, deleteStoredSessions, pruneStoredSessions } from '../api/sessionStore.js'
 import { resolveRunCommand } from '../api/runCommand.js'
 import { getProjectRoot, loadConfigSafe, parseArgs, redactSecrets, stripRedactedSecrets } from '../api/lib.js'
 import {
@@ -66,6 +66,7 @@ ensureLocalConfigFiles()
 try {
     pruneOldLogs(PROJECT_ROOT, 14)
     pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
+    pruneStoredSessions(PROJECT_ROOT, loadConfigSafe(PROJECT_ROOT)?.data?.sessionPath || 'sessions')
 } catch {}
 
 const cliArgs = parseArgs(process.argv.slice(2), { boolean: ['help'] })
@@ -180,6 +181,7 @@ pm.on('exit', lastExit => {
     try {
         pruneOldLogs(PROJECT_ROOT, 14)
         pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
+        pruneStoredSessions(PROJECT_ROOT, loadConfigSafe(PROJECT_ROOT)?.data?.sessionPath || 'sessions')
     } catch {}
     broadcastSse('status', getEffectiveStatusPayload('console-exit'))
 })
