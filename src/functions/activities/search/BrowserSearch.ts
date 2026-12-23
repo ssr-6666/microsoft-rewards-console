@@ -18,6 +18,11 @@ const MAX_QUERY_ATTEMPTS = 5
 const MAX_CONSECUTIVE_MEASURE_ERRORS = 3
 const STAGNANT_DIAG_THRESHOLD = 3
 const MAX_SESSION_RECOVERIES = 1
+const MAX_COOLDOWN_BACKOFFS = 2
+const COOLDOWN_BACKOFF_RANGES_MS: ReadonlyArray<readonly [number, number]> = [
+    [8 * 60_000, 11 * 60_000],
+    [12 * 60_000, 16 * 60_000]
+]
 
 const POINTS_MAX_SEARCHES = 100
 const POINTS_STAGNANT_LIMIT = 10
@@ -32,6 +37,7 @@ interface SessionStats {
     totalGained: number
     performed: number
     stagnant: number
+    stoppedByCooldown: boolean
 }
 
 interface SearchPageDiagnostic {
@@ -67,11 +73,15 @@ export class Search extends BaseActivity {
                     tracker.context,
                     `已达 ${tracker.maxSearches} 次搜索上限但积分仍有缺口 | ${tracker.progress()}`
                 )
-            } else if (stats.totalGained === 0 && stats.stagnant >= tracker.stagnantLimit && !tracker.done()) {
+            } else if (
+                stats.totalGained === 0 &&
+                !tracker.done() &&
+                (stats.stagnant >= tracker.stagnantLimit || stats.stoppedByCooldown)
+            ) {
                 this.bot.logger.warn(
                     isMobile,
                     tracker.context,
-                    `连续 ${stats.stagnant} 次搜索均未获得积分（${tracker.progress()}），大概率触发微软搜索冷却或隐性限流；建议间隔 4~6 小时后再单跑补刷`
+                    `本轮搜索未获得积分（${tracker.progress()}，执行=${stats.performed}次），大概率处于微软深度搜索冷却或隐性限流；建议间隔 4~6 小时后再单跑补刷`
                 )
             }
 
@@ -115,7 +125,7 @@ export class Search extends BaseActivity {
     }
 
     private async runSearchSession(page: Page, isMobile: boolean, tracker: SearchTracker): Promise<SessionStats> {
-        const stats: SessionStats = { totalGained: 0, performed: 0, stagnant: 0 }
+        const stats: SessionStats = { totalGained: 0, performed: 0, stagnant: 0, stoppedByCooldown: false }
 
         try {
             const ready = await tracker.prepare()
@@ -141,6 +151,7 @@ export class Search extends BaseActivity {
             let consecutiveMeasureErrors = 0
             let diagLoggedInStreak = false
             let sessionRecoveryCount = 0
+            let cooldownBackoffCount = 0
             let diagnosticSnapshotCaptured = false
 
             while (!tracker.done() && stats.performed < tracker.maxSearches && stats.stagnant < tracker.stagnantLimit) {
@@ -263,6 +274,79 @@ export class Search extends BaseActivity {
                                 page,
                                 new Error(`Search stagnant diagnostic: ${diag.likelyCause}`)
                             ).catch(() => {})
+                        }
+
+                        const isLikelyCooldown = !hasAbnormalPage && !needsReauth
+                        if (isLikelyCooldown) {
+                            if (cooldownBackoffCount < MAX_COOLDOWN_BACKOFFS) {
+                                const range = COOLDOWN_BACKOFF_RANGES_MS[cooldownBackoffCount] ?? [
+                                    12 * 60_000,
+                                    16 * 60_000
+                                ]
+                                cooldownBackoffCount++
+                                const targetWaitMs = this.bot.utils.randomDelay(range[0], range[1])
+                                this.bot.logger.warn(
+                                    isMobile,
+                                    'SEARCH-COOLDOWN',
+                                    `检测到疑似微软搜索冷却，暂停连搜进入第 ${cooldownBackoffCount}/${MAX_COOLDOWN_BACKOFFS} 次静默退避（目标约 ${(targetWaitMs / 60_000).toFixed(1)} 分钟）`
+                                )
+
+                                const waitStartedAt = Date.now()
+                                let tasksRun = 0
+                                if (typeof this.bot.runDuringSearchCooldown === 'function') {
+                                    try {
+                                        tasksRun = await this.bot.runDuringSearchCooldown(targetWaitMs)
+                                    } catch (interleaveError) {
+                                        if (isBrowserClosedError(interleaveError)) throw interleaveError
+                                        this.bot.logger.warn(
+                                            isMobile,
+                                            'SEARCH-COOLDOWN',
+                                            `静默退避期穿插执行待办任务时出现异常 | ${interleaveError instanceof Error ? interleaveError.message : String(interleaveError)}`
+                                        )
+                                    }
+                                }
+
+                                const elapsedMs = Date.now() - waitStartedAt
+                                const remainingWaitMs = Math.max(0, targetWaitMs - elapsedMs)
+                                if (tasksRun > 0) {
+                                    this.bot.logger.info(
+                                        isMobile,
+                                        'SEARCH-COOLDOWN',
+                                        `静默退避期已穿插完成 ${tasksRun} 项待办任务（耗时 ${(elapsedMs / 60_000).toFixed(1)} 分钟）` +
+                                            (remainingWaitMs > 0
+                                                ? `，继续静默等待 ${(remainingWaitMs / 60_000).toFixed(1)} 分钟后恢复搜索`
+                                                : '，已覆盖退避时长，立即恢复搜索'),
+                                        'green'
+                                    )
+                                }
+
+                                if (remainingWaitMs > 0) {
+                                    await this.bot.utils.wait(remainingWaitMs)
+                                }
+
+                                if (typeof page.isClosed === 'function' && page.isClosed()) {
+                                    throw new Error('Target page, context or browser has been closed')
+                                }
+
+                                await page.goto(URLs.bing.origin)
+                                await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
+                                await this.bot.browser.utils.tryDismissAllMessages(page)
+                                stats.stagnant = 0
+                                diagLoggedInStreak = false
+                                this.bot.logger.info(
+                                    isMobile,
+                                    'SEARCH-COOLDOWN',
+                                    `第 ${cooldownBackoffCount}/${MAX_COOLDOWN_BACKOFFS} 次冷却静默退避结束，恢复必应搜索`
+                                )
+                            } else {
+                                stats.stoppedByCooldown = true
+                                this.bot.logger.warn(
+                                    isMobile,
+                                    'SEARCH-COOLDOWN',
+                                    `已完成 ${MAX_COOLDOWN_BACKOFFS} 次冷却退避后仍连续 ${stats.stagnant} 次未获得积分，提前停止本轮搜索以避免继续刺激风控`
+                                )
+                                break
+                            }
                         }
                     }
                 }

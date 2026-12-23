@@ -132,6 +132,7 @@ export class MicrosoftRewardsBot {
     private accounts: Account[]
     private searchManager: SearchManager
     private login = new Login(this)
+    private cooldownWorkHandler: ((budgetMs: number) => Promise<number>) | null = null
 
     public http!: HttpClient
 
@@ -201,6 +202,11 @@ export class MicrosoftRewardsBot {
         await this.login.verifyBingSession(page, account)
         await this.browser.func.synchronizeActiveBrowserCookies('SEARCH-BING-REAUTH')
         return true
+    }
+
+    public async runDuringSearchCooldown(budgetMs: number): Promise<number> {
+        if (!this.cooldownWorkHandler) return 0
+        return await this.cooldownWorkHandler(budgetMs)
     }
 
     async refreshCurrentRewardsContext(reason: string): Promise<boolean> {
@@ -1066,17 +1072,89 @@ export class MicrosoftRewardsBot {
                         await this.activities.doMorePromotions(data)
                         await this.gapBetweenWorkers()
                     }
-                    if (appAvailable && this.config.workers.doDailyCheckIn) {
-                        await this.activities.doDailyCheckIn()
-                        await this.gapBetweenWorkers()
+                    const deferredAppTasks: Array<{ name: string; run: () => Promise<void> }> = []
+                    const canDeferAppTasks =
+                        !parallel &&
+                        !apiSearch &&
+                        appAvailable &&
+                        this.config.workers.doDesktopSearch &&
+                        browserEarnable.desktopSearchPoints > 0
+
+                    const runDeferredAppTask = async (task: { name: string; run: () => Promise<void> }) => {
+                        await executionContext.run({ isMobile: true, account }, async () => {
+                            await task.run()
+                        })
                     }
-                    if (appAvailable && this.config.workers.doAppPromotions && appData) {
-                        await this.activities.doAppPromotions(appData)
-                        await this.gapBetweenWorkers()
+
+                    if (canDeferAppTasks) {
+                        if (this.config.workers.doDailyCheckIn) {
+                            deferredAppTasks.push({
+                                name: '每日签到',
+                                run: () => this.activities.doDailyCheckIn()
+                            })
+                        }
+                        if (this.config.workers.doAppPromotions && appData) {
+                            const appDashboard = appData
+                            deferredAppTasks.push({
+                                name: '应用推广',
+                                run: () => this.activities.doAppPromotions(appDashboard)
+                            })
+                        }
+                        if (this.config.workers.doReadToEarn) {
+                            deferredAppTasks.push({
+                                name: '读文赚积分',
+                                run: () => this.activities.doReadToEarn()
+                            })
+                        }
                     }
-                    if (appAvailable && this.config.workers.doReadToEarn) {
-                        await this.activities.doReadToEarn()
-                        await this.gapBetweenWorkers()
+
+                    const drainDeferredAppTasks = async (budgetMs?: number): Promise<number> => {
+                        let executed = 0
+                        const startedAt = Date.now()
+
+                        while (deferredAppTasks.length > 0) {
+                            if (budgetMs !== undefined && executed > 0 && Date.now() - startedAt >= budgetMs) {
+                                break
+                            }
+                            const nextTask = deferredAppTasks.shift()!
+                            await runDeferredAppTask(nextTask)
+                            executed++
+
+                            if (deferredAppTasks.length > 0) {
+                                if (budgetMs !== undefined) {
+                                    const remaining = budgetMs - (Date.now() - startedAt)
+                                    if (remaining <= 15_000) break
+                                    const shortGap = Math.min(this.utils.randomDelay(15_000, 35_000), remaining - 5_000)
+                                    if (shortGap > 0) await this.utils.wait(shortGap)
+                                } else {
+                                    await this.gapBetweenWorkers()
+                                }
+                            }
+                        }
+
+                        return executed
+                    }
+
+                    if (deferredAppTasks.length > 0) {
+                        this.cooldownWorkHandler = budgetMs => drainDeferredAppTasks(budgetMs)
+                        this.logger.info(
+                            'main',
+                            'FLOW',
+                            `已将 ${deferredAppTasks.length} 项移动端 App 任务（${deferredAppTasks.map(t => t.name).join('、')}）预留为桌面搜索冷却静默期穿插执行（若未触发冷却则在搜索结束后补齐）`
+                        )
+                    } else {
+                        if (appAvailable && this.config.workers.doDailyCheckIn) {
+                            await this.activities.doDailyCheckIn()
+                            await this.gapBetweenWorkers()
+                        }
+                        if (appAvailable && this.config.workers.doAppPromotions && appData) {
+                            await this.activities.doAppPromotions(appData)
+                            await this.gapBetweenWorkers()
+                        }
+                        if (appAvailable && this.config.workers.doReadToEarn) {
+                            await this.activities.doReadToEarn()
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (this.config.workers.doPunchCards) {
                         await this.activities.doPunchCardsMobile(data)
@@ -1145,6 +1223,16 @@ export class MicrosoftRewardsBot {
                             desktopPoints = await this.searchManager.searchDesktop(account)
                         }
                     }
+
+                    this.cooldownWorkHandler = null
+                    if (deferredAppTasks.length > 0) {
+                        this.logger.info(
+                            'main',
+                            'FLOW',
+                            `桌面搜索已结束，开始补齐剩余 ${deferredAppTasks.length} 项待办 App 任务（${deferredAppTasks.map(t => t.name).join('、')}）`
+                        )
+                        await drainDeferredAppTasks()
+                    }
                 }
 
                 this.logger.info(
@@ -1187,6 +1275,7 @@ export class MicrosoftRewardsBot {
                 }
             })
         } finally {
+            this.cooldownWorkHandler = null
             if (edgeBrowsingTask) {
                 edgeBrowsingController.abort()
                 await edgeBrowsingTask
