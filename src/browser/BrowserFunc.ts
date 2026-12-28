@@ -443,21 +443,52 @@ export default class BrowserFunc {
     }
 
     private async fetchBootstrapHtml(page: Page, url: string, route: string): Promise<string> {
-        try {
-            const res = await page.request.get(url, { timeout: 20000 })
-            if (res.ok()) return await res.text()
+        const maxAttempts = 3
+        const retryableStatuses = new Set([408, 429, 500, 502, 503, 504])
 
-            this.bot.logger.warn(
-                this.bot.isMobile,
-                'BOOTSTRAP',
-                `获取 ${route} HTML 失败 | 状态码=${res.status()} - 快照和 action 发现可能不完整`
-            )
-        } catch (error) {
-            this.bot.logger.warn(
-                this.bot.isMobile,
-                'BOOTSTRAP',
-                `获取 ${route} HTML 失败 | 错误=${error instanceof Error ? error.message : String(error)} - 快照和 action 发现可能不完整`
-            )
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                const res = await page.request.get(url, { timeout: 20000 })
+                if (res.ok()) return await res.text()
+
+                const status = res.status()
+                if (retryableStatuses.has(status) && attempt < maxAttempts) {
+                    const delayMs = 2000 * attempt
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'BOOTSTRAP',
+                        `获取 ${route} HTML 瞬时失败 | 状态码=${status} (${attempt}/${maxAttempts})，${delayMs}ms 后重试`
+                    )
+                    await this.bot.utils.wait(delayMs)
+                    continue
+                }
+
+                this.bot.logger.warn(
+                    this.bot.isMobile,
+                    'BOOTSTRAP',
+                    `获取 ${route} HTML 失败 | 状态码=${status} - 快照和 action 发现可能不完整`
+                )
+                return ''
+            } catch (error) {
+                if (isBrowserClosedError(error)) throw error
+                const msg = error instanceof Error ? error.message : String(error)
+                if (attempt < maxAttempts) {
+                    const delayMs = 2000 * attempt
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'BOOTSTRAP',
+                        `获取 ${route} HTML 瞬时异常 (${attempt}/${maxAttempts}) | 错误=${msg}，${delayMs}ms 后重试`
+                    )
+                    await this.bot.utils.wait(delayMs)
+                    continue
+                }
+
+                this.bot.logger.warn(
+                    this.bot.isMobile,
+                    'BOOTSTRAP',
+                    `获取 ${route} HTML 失败 | 错误=${msg} - 快照和 action 发现可能不完整`
+                )
+            }
         }
 
         return ''

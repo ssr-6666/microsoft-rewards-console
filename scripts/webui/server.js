@@ -150,7 +150,7 @@ pm.on('exit', lastExit => {
         let marked = 0
         for (const acc of currentConsoleRunAccounts) {
             const stat = byEmail.get(acc.email.toLowerCase())
-            if (stat?.success === true && stat?.skipped !== true) {
+            if (stat?.success === true && stat?.skipped !== true && stat?.searchIncomplete !== true) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                     collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
                     balance: stat.finalPoints ?? stat.live?.balance ?? null
@@ -158,12 +158,16 @@ pm.on('exit', lastExit => {
                 marked++
             }
         }
-        if (lastExit?.code === 0 && marked === 0 && currentConsoleRunAccounts.length > 0 && !hasGlobalBotWarn) {
+        const hasSearchIncomplete = currentConsoleRunAccounts.some(
+            acc => byEmail.get(acc.email.toLowerCase())?.searchIncomplete === true
+        )
+        if (lastExit?.code === 0 && marked === 0 && currentConsoleRunAccounts.length > 0 && !hasGlobalBotWarn && !hasSearchIncomplete) {
             for (const acc of currentConsoleRunAccounts) {
                 const stat = byEmail.get(acc.email.toLowerCase())
                 const hasBotWarn =
                     stat?.skipped === true ||
                     stat?.partial === true ||
+                    stat?.searchIncomplete === true ||
                     stat?.success === false ||
                     /Fraud_UserWarning/i.test(String(stat?.error || ''))
                 if (!hasBotWarn) {
@@ -313,6 +317,9 @@ const guardTracker = {
             earnable: a.earnable,
             streakProtection: a.streakProtection,
             edgeBrowsing: a.edgeBrowsing,
+            partial: Boolean(a.partial),
+            searchIncomplete: Boolean(a.searchIncomplete),
+            searchRemaining: a.searchRemaining ?? null,
             done: a.success != null,
             success: a.success,
             error: a.error

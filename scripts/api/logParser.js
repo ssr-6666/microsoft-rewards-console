@@ -92,6 +92,9 @@ function ensureAccount(state, email) {
         searchSummary: null, // { mobile, desktop, bonus, total }
         streakProtection: null, // { enabled, remainingDays, streakCounter, updatedAt }
         edgeBrowsing: null, // background Edge activity progress and ETA
+        searchIncomplete: false,
+        searchRemaining: null,
+        searchCooldownStopped: false,
         durationSeconds: null,
         success: null,
         skipped: false,
@@ -448,7 +451,47 @@ export function applyLogToRunState(state, entry) {
 
     if (!entry.parsed) return null
 
+    const searchStatusEvent = (() => {
+        const msgText = entry.message ?? ''
+        if (entry.title === 'SEARCH-COOLDOWN' && msgText.includes('提前停止本轮搜索')) {
+            const acc = ensureAccount(state, accountEmailForEntry(state, entry))
+            if (acc) {
+                acc.searchCooldownStopped = true
+                acc.searchIncomplete = true
+            }
+            return 'search-cooldown'
+        }
+        if (entry.title === 'SEARCH-BING') {
+            if (msgText.startsWith('本轮搜索未获得积分')) {
+                const acc = ensureAccount(state, accountEmailForEntry(state, entry))
+                if (acc) {
+                    const remMatch = msgText.match(/remaining=(\d+)/)
+                    acc.searchIncomplete = true
+                    if (remMatch) acc.searchRemaining = Number(remMatch[1])
+                }
+                return 'search-incomplete'
+            }
+            if (msgText.startsWith('必应搜索完成')) {
+                const acc = ensureAccount(state, accountEmailForEntry(state, entry))
+                if (acc) {
+                    const gained = firstNumericField(msgText, ['获得积分', 'pointsGained'])
+                    const rem = firstNumericField(msgText, ['remaining'])
+                    if (rem != null) acc.searchRemaining = rem
+                    if (gained === 0 && rem != null && rem > 0) {
+                        acc.searchIncomplete = true
+                    } else if (rem === 0) {
+                        acc.searchIncomplete = false
+                        acc.searchCooldownStopped = false
+                    }
+                }
+                return 'search-complete'
+            }
+        }
+        return null
+    })()
+
     if (applyLivePoints(state, entry)) return 'points'
+    if (searchStatusEvent) return searchStatusEvent
     const edgeBrowsingEvent = applyEdgeBrowsing(state, entry)
     if (edgeBrowsingEvent) return edgeBrowsingEvent
 
@@ -472,6 +515,9 @@ export function applyLogToRunState(state, entry) {
                     acc.geoLocale = m[2].trim()
                     acc.locale = m[3] || null
                     acc.cachedRegion = m[4] || null
+                    acc.searchIncomplete = false
+                    acc.searchRemaining = null
+                    acc.searchCooldownStopped = false
                     if (acc.edgeBrowsing) acc.edgeBrowsing.waitingForBackground = false
                 }
                 state.currentEmail = acc ? acc.email : m[1]
@@ -545,7 +591,13 @@ export function applyLogToRunState(state, entry) {
                     acc.initialPoints = Number(m[3])
                     acc.finalPoints = Number(m[4])
                     acc.durationSeconds = Number(m[5])
-                    acc.success = true
+                    if (acc.searchIncomplete) {
+                        acc.partial = true
+                        acc.success = false
+                    } else {
+                        acc.partial = false
+                        acc.success = true
+                    }
                     acc.live.gained = Number(m[2])
                     acc.live.balance = Number(m[4])
                     const at = eventTime(entry)

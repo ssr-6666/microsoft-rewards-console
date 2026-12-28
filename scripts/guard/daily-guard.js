@@ -1385,8 +1385,13 @@ async function runCli() {
     const getAccountStat = email => accountStatsByLower.get(String(email || '').trim().toLowerCase())
 
     const succeededEmails = []
+    const searchIncompleteEmails = []
     for (const acc of result.passedAccounts) {
         const stat = getAccountStat(acc.email)
+        if (stat?.searchIncomplete === true) {
+            searchIncompleteEmails.push(acc.email)
+            continue
+        }
         if (stat?.success === true && stat?.skipped !== true) {
             markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                 collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
@@ -1395,11 +1400,17 @@ async function runCli() {
             succeededEmails.push(acc.email)
         }
     }
-    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控/跳过，也记录完成
-    if (exitCode === 0 && !sawBotWarning && !sawLoginError && succeededEmails.length === 0) {
+    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控/跳过/冷却待补刷，也记录完成
+    if (
+        exitCode === 0 &&
+        !sawBotWarning &&
+        !sawLoginError &&
+        succeededEmails.length === 0 &&
+        searchIncompleteEmails.length === 0
+    ) {
         for (const acc of result.passedAccounts) {
             const stat = getAccountStat(acc.email)
-            if (stat?.success !== false && stat?.skipped !== true) {
+            if (stat?.success !== false && stat?.skipped !== true && stat?.partial !== true && !stat?.searchIncomplete) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
                     collected: stat?.live?.gained ?? 0,
                     balance: stat?.live?.balance ?? null
@@ -1411,7 +1422,9 @@ async function runCli() {
 
     const allDoneNow = syncGlobalLastSuccess(PROJECT_ROOT, result.accounts)
     appendGuardLog(
-        `主任务结束，退出码=${exitCode} | 本次成功=${succeededEmails.length}/${result.passedAccounts.length} | 全部账号今日均完成=${allDoneNow}`
+        `主任务结束，退出码=${exitCode} | 本次成功=${succeededEmails.length}/${result.passedAccounts.length}` +
+            (searchIncompleteEmails.length ? ` | 搜索冷却待补刷=${searchIncompleteEmails.length}` : '') +
+            ` | 全部账号今日均完成=${allDoneNow}`
     )
 
     if (sawBotWarning) {
@@ -1428,10 +1441,16 @@ async function runCli() {
         )
     } else if (exitCode === 0) {
         if (result.guard.notifyOnFinish) {
-            const msg = result.partial
-                ? `本次 ${succeededEmails.length} 个正常账号已完成，另有 ${result.blockedAccounts.length} 个异常账号已跳过。`
-                : `本次 ${succeededEmails.length} 个账号任务已安全结束，可打开控制台查看明细。`
-            sendWindowsNotification('Microsoft Rewards 今日任务完成', msg, 'Info')
+            const msg = searchIncompleteEmails.length
+                ? `本次 ${succeededEmails.length} 个账号已完成，另有 ${searchIncompleteEmails.length} 个账号遇到搜索冷却暂未拿满搜索分（已保留待补刷状态，可隔几小时后补跑）。`
+                : result.partial
+                  ? `本次 ${succeededEmails.length} 个正常账号已完成，另有 ${result.blockedAccounts.length} 个异常账号已跳过。`
+                  : `本次 ${succeededEmails.length} 个账号任务已安全结束，可打开控制台查看明细。`
+            sendWindowsNotification(
+                searchIncompleteEmails.length ? 'Microsoft Rewards 部分账号待补刷' : 'Microsoft Rewards 今日任务完成',
+                msg,
+                searchIncompleteEmails.length ? 'Warning' : 'Info'
+            )
         }
     } else if (result.guard.notifyOnFinish) {
         sendWindowsNotification(

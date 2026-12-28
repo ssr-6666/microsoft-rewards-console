@@ -191,6 +191,9 @@ export class ProcessManager extends EventEmitter {
             earnable: a.earnable,
             streakProtection: a.streakProtection,
             edgeBrowsing: a.edgeBrowsing,
+            partial: Boolean(a.partial),
+            searchIncomplete: Boolean(a.searchIncomplete),
+            searchRemaining: a.searchRemaining ?? null,
             done: a.success != null,
             success: a.success,
             error: a.error

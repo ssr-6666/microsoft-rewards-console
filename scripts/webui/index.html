@@ -755,13 +755,16 @@ function renderOverview() {
         const spColor = sp.enabled === true ? 'var(--ok)' : 'var(--muted)';
         streakHintHtml = `<div style="margin-top:2px;font-size:11px;color:${spColor}">${escapeHtml(`连击保护：${spState}${spDays}`)}</div>`;
       }
+      const searchHintHtml = (!acc.completedToday && live?.searchIncomplete)
+        ? `<div style="margin-top:4px;font-size:11px;color:var(--warn)">${escapeHtml(live.searchRemaining != null ? `搜索冷却待补刷（剩 ${live.searchRemaining} 分）` : '搜索冷却待补刷')}</div>`
+        : '';
       const safeEmailAttr = escapeHtml(acc.email);
       return `
         <tr>
           <td><strong>#${slotNum}</strong></td>
           <td>${escapeHtml(acc.email)}</td>
           <td>${escapeHtml(acc.expectedCountry || acc.geoLocale || 'CN')} · ${escapeHtml(formatProxyLabel(acc))}</td>
-          <td>${statusPill}${edgeHintHtml}${streakHintHtml}</td>
+          <td>${statusPill}${searchHintHtml}${edgeHintHtml}${streakHintHtml}</td>
           <td>+${gainedText}</td>
           <td>${escapeHtml(balanceText)}</td>
           <td>

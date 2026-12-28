@@ -288,6 +288,25 @@ export class Login {
 
         let foundStates = results.filter((s): s is LoginState => s !== null)
 
+        if (foundStates.length === 0 && hostname === 'login.microsoft.com' && url.pathname.toLowerCase().includes('/fido/')) {
+            await this.bot.utils.wait(1500)
+            const skipBtnVisible = await page
+                .locator(`${this.selectors.secondaryButton}, button#iCancel, a#iCancel, [data-testid="cancelButton"]`)
+                .first()
+                .isVisible()
+                .catch(() => false)
+            if (skipBtnVisible) {
+                foundStates.push('PASSKEY_VIDEO')
+            } else {
+                try {
+                    const nextHost = new URL(page.url()).hostname.toLowerCase()
+                    if (nextHost === 'bing.com' || nextHost.endsWith('.bing.com') || nextHost === 'account.microsoft.com') {
+                        return 'LOGGED_IN'
+                    }
+                } catch {}
+            }
+        }
+
         if (foundStates.length === 0) {
             this.bot.logger.debug(this.bot.isMobile, 'DETECT-STATE', '未找到匹配的状态')
             return 'UNKNOWN'
@@ -863,8 +882,55 @@ export class Login {
             case 'PASSKEY_VIDEO':
             case 'PASSKEY_ERROR': {
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', '跳过Passkey提示')
-                const clicked = await this.bot.browser.utils.ghostClick(page, this.selectors.secondaryButton)
+                const skipSelectors = [
+                    this.selectors.secondaryButton,
+                    'button#iCancel',
+                    'a#iCancel',
+                    '[data-testid="cancelButton"]'
+                ]
+                const isStillOnPasskeyPage = (): boolean => {
+                    try {
+                        const cur = new URL(page.url())
+                        const host = cur.hostname.toLowerCase()
+                        if (host === 'bing.com' || host.endsWith('.bing.com') || host === 'account.microsoft.com') {
+                            return false
+                        }
+                        return true
+                    } catch {
+                        return true
+                    }
+                }
+
+                let clicked = false
+                for (const selector of skipSelectors) {
+                    const visible = await page
+                        .locator(selector)
+                        .first()
+                        .waitFor({ state: 'visible', timeout: selector === this.selectors.secondaryButton ? 3000 : 1000 })
+                        .then(() => true)
+                        .catch(() => false)
+                    if (!visible) {
+                        if (!isStillOnPasskeyPage()) {
+                            this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Passkey提示页已自动跳转，继续登录流程')
+                            return true
+                        }
+                        continue
+                    }
+
+                    clicked = await this.bot.browser.utils.ghostClick(page, selector)
+                    if (clicked) break
+
+                    if (!isStillOnPasskeyPage()) {
+                        this.bot.logger.info(this.bot.isMobile, 'LOGIN', '点击Passkey跳过按钮瞬间页面已自动跳转，继续登录流程')
+                        return true
+                    }
+                }
+
                 if (!clicked) {
+                    if (!isStillOnPasskeyPage()) {
+                        this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Passkey提示页已完成跳转，继续登录流程')
+                        return true
+                    }
                     this.bot.logger.warn(this.bot.isMobile, 'LOGIN', '无法跳过Passkey提示')
                     return false
                 }
