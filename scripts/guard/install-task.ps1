@@ -27,7 +27,7 @@ if ($DelayMinutes -gt 0) {
 $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+    -ExecutionTimeLimit (New-TimeSpan -Hours 6)
 $Settings.DisallowStartIfOnBatteries = $true
 $Settings.StopIfGoingOnBatteries = $true
 

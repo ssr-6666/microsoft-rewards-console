@@ -75,6 +75,61 @@ function findAccountKey(state, email) {
     return null
 }
 
+function createSearchPlatformStatus() {
+    return {
+        MOBILE: { incomplete: false, remaining: null, cooldownStopped: false },
+        DESKTOP: { incomplete: false, remaining: null, cooldownStopped: false }
+    }
+}
+
+function resetAccountForNewRun(acc) {
+    acc.initialPoints = null
+    acc.collectedPoints = null
+    acc.finalPoints = null
+    acc.earnable = null
+    acc.searchSummary = null
+    acc.edgeBrowsing = null
+    acc.searchIncomplete = false
+    acc.searchRemaining = null
+    acc.searchCooldownStopped = false
+    acc.searchByPlatform = createSearchPlatformStatus()
+    acc.durationSeconds = null
+    acc.success = null
+    acc.skipped = false
+    acc.partial = false
+    acc.error = null
+    acc.live = {
+        balance: acc.live?.balance ?? null,
+        gained: 0,
+        bySource: {},
+        lastUpdateTs: acc.live?.lastUpdateTs ?? null
+    }
+    acc._searchLive = { searchMobile: 0, searchDesktop: 0, bonus: 0, read: 0, punchcard: 0 }
+}
+
+function recomputeAccountSearchStatus(acc) {
+    if (!acc) return
+    const byPlat = acc.searchByPlatform || createSearchPlatformStatus()
+    acc.searchByPlatform = byPlat
+    const mobile = byPlat.MOBILE
+    const desktop = byPlat.DESKTOP
+    acc.searchIncomplete = Boolean(mobile?.incomplete || desktop?.incomplete)
+    acc.searchCooldownStopped = Boolean(mobile?.cooldownStopped || desktop?.cooldownStopped)
+
+    const incompleteRems = []
+    if (mobile?.incomplete && typeof mobile.remaining === 'number') incompleteRems.push(mobile.remaining)
+    if (desktop?.incomplete && typeof desktop.remaining === 'number') incompleteRems.push(desktop.remaining)
+
+    if (incompleteRems.length > 0) {
+        acc.searchRemaining = incompleteRems.reduce((a, b) => a + b, 0)
+    } else if (acc.searchIncomplete) {
+        const known = [mobile?.remaining, desktop?.remaining].filter(v => typeof v === 'number' && v > 0)
+        acc.searchRemaining = known.length ? known.reduce((a, b) => a + b, 0) : acc.searchRemaining
+    } else {
+        acc.searchRemaining = 0
+    }
+}
+
 function ensureAccount(state, email) {
     if (!email) return null
     const existingKey = findAccountKey(state, email)
@@ -95,6 +150,7 @@ function ensureAccount(state, email) {
         searchIncomplete: false,
         searchRemaining: null,
         searchCooldownStopped: false,
+        searchByPlatform: createSearchPlatformStatus(),
         durationSeconds: null,
         success: null,
         skipped: false,
@@ -108,7 +164,7 @@ function ensureAccount(state, email) {
         }
     }
     Object.defineProperty(acc, '_searchLive', {
-        value: { search: 0, bonus: 0, read: 0 },
+        value: { searchMobile: 0, searchDesktop: 0, bonus: 0, read: 0, punchcard: 0 },
         enumerable: false,
         writable: true,
         configurable: true
@@ -143,7 +199,7 @@ const RE = {
 }
 
 function numericField(message, name) {
-    const match = message.match(new RegExp(`(?:^| \\| )${name}=(-?\\d+(?:\\.\\d+)?)(?= \\| |$)`))
+    const match = message.match(new RegExp(`(?:^| \\| |\\| )${name}=(-?\\d+(?:\\.\\d+)?)(?= \\| |\\s*（|$)`))
     return match ? Number(match[1]) : null
 }
 
@@ -166,7 +222,13 @@ function eventTime(entry) {
 
 function accountEmailForEntry(state, entry) {
     if (entry.user) {
-        const mapped = state.userToEmail[entry.user] || state.userToEmail[String(entry.user).toLowerCase()]
+        const userLower = String(entry.user).toLowerCase()
+        // 同邮箱前缀多号（如 foo@outlook.com 与 foo@gmail.com）串行时优先归属当前活跃账号
+        if (state.currentEmail) {
+            const curLocal = String(state.currentEmail).split('@')[0].toLowerCase()
+            if (curLocal === userLower) return state.currentEmail
+        }
+        const mapped = state.userToEmail[entry.user] || state.userToEmail[userLower]
         if (mapped) return mapped
     }
     return state.currentEmail || null
@@ -201,7 +263,7 @@ function pointEventSource(title, message) {
                 ? 'claimBonus'
                 : null
         case 'CLAIM-REWARD':
-            return message.startsWith('奖励已领取') ? 'claimReward' : null
+            return message.startsWith('奖励已领取') ? 'punchcard-live' : null
         case 'URL-REWARD':
             return (message.startsWith('UrlReward 完成') || message.startsWith('UrlReward 未获得积分'))
                 ? 'urlReward'
@@ -215,7 +277,8 @@ function pointEventSource(title, message) {
                 ? 'appReward'
                 : null
         case 'PUNCHCARD':
-            return (message.includes('COMPLETE') || message.includes('in progress')) ? 'punchcard' : null
+            if (message.startsWith('已上报子任务')) return 'punchcard-live'
+            return (message.includes('COMPLETE') || message.includes('in progress')) ? 'punchcard-summary' : null
         case 'SEARCH-ON-BING-SEARCH':
             return message.startsWith('SearchOnBing 活动完成') ? 'searchOnBing' : null
         default:
@@ -260,10 +323,11 @@ function applyLivePoints(state, entry) {
     }
 
     let m
+    const searchBucketKey = entry.platform === 'MOBILE' ? 'searchMobile' : 'searchDesktop'
     if ((entry.title === 'SEARCH-BING' || entry.title === 'SEARCH-BONUS') && (m = msg.match(RE.searchStart))) {
         const acc = target()
         if (acc?._searchLive) {
-            acc._searchLive[entry.title === 'SEARCH-BONUS' ? 'bonus' : 'search'] = 0
+            acc._searchLive[entry.title === 'SEARCH-BONUS' ? 'bonus' : searchBucketKey] = 0
         }
         return setBalance(acc, num(m[1]))
     }
@@ -277,9 +341,11 @@ function applyLivePoints(state, entry) {
         acc.live.gained = total
         acc.live.balance = balance
         if (acc._searchLive) {
-            acc._searchLive.search = 0
+            acc._searchLive.searchMobile = 0
+            acc._searchLive.searchDesktop = 0
             acc._searchLive.bonus = 0
             acc._searchLive.read = 0
+            acc._searchLive.punchcard = 0
         }
         if (changed) touch(acc)
         return changed
@@ -292,22 +358,62 @@ function applyLivePoints(state, entry) {
     const balance = firstNumericField(msg, ['currentBalance', '当前余额', '现余额'])
     if (gained == null && balance == null) return false
 
-    if (sourceTag === 'search-live' || sourceTag === 'bonus-live' || sourceTag === 'read-live') {
-        const source = sourceTag === 'search-live' ? 'search' : sourceTag === 'bonus-live' ? 'bonus' : 'read'
+    if (
+        sourceTag === 'search-live' ||
+        sourceTag === 'bonus-live' ||
+        sourceTag === 'read-live' ||
+        sourceTag === 'punchcard-live'
+    ) {
+        const bucket =
+            sourceTag === 'search-live'
+                ? searchBucketKey
+                : sourceTag === 'bonus-live'
+                  ? 'bonus'
+                  : sourceTag === 'read-live'
+                    ? 'read'
+                    : 'punchcard'
+        const source =
+            sourceTag === 'search-live'
+                ? 'search'
+                : sourceTag === 'bonus-live'
+                  ? 'bonus'
+                  : sourceTag === 'read-live'
+                    ? 'read'
+                    : 'punchcard'
         const acc = target()
         if (acc && gained > 0 && acc._searchLive) {
-            acc._searchLive[source] = (acc._searchLive[source] || 0) + gained
+            acc._searchLive[bucket] = (acc._searchLive[bucket] || 0) + gained
         }
         return addGain(acc, gained ?? 0, balance, source)
     }
 
-    if (sourceTag === 'search-summary' || sourceTag === 'bonus-summary' || sourceTag === 'read-summary') {
-        const source = sourceTag === 'search-summary' ? 'search' : sourceTag === 'bonus-summary' ? 'bonus' : 'read'
+    if (
+        sourceTag === 'search-summary' ||
+        sourceTag === 'bonus-summary' ||
+        sourceTag === 'read-summary' ||
+        sourceTag === 'punchcard-summary'
+    ) {
+        const bucket =
+            sourceTag === 'search-summary'
+                ? searchBucketKey
+                : sourceTag === 'bonus-summary'
+                  ? 'bonus'
+                  : sourceTag === 'read-summary'
+                    ? 'read'
+                    : 'punchcard'
+        const source =
+            sourceTag === 'search-summary'
+                ? 'search'
+                : sourceTag === 'bonus-summary'
+                  ? 'bonus'
+                  : sourceTag === 'read-summary'
+                    ? 'read'
+                    : 'punchcard'
         const acc = target()
         if (!acc) return false
-        const already = acc._searchLive?.[source] ?? 0
+        const already = acc._searchLive?.[bucket] ?? 0
         const delta = gained != null ? Math.max(0, gained - already) : 0
-        if (acc._searchLive) acc._searchLive[source] = 0
+        if (acc._searchLive) acc._searchLive[bucket] = 0
         return addGain(acc, delta, balance, source)
     }
 
@@ -453,36 +559,66 @@ export function applyLogToRunState(state, entry) {
 
     const searchStatusEvent = (() => {
         const msgText = entry.message ?? ''
+        const platKey = entry.platform === 'MOBILE' ? 'MOBILE' : 'DESKTOP'
+        const getPlatState = acc => {
+            if (!acc.searchByPlatform) acc.searchByPlatform = createSearchPlatformStatus()
+            if (!acc.searchByPlatform[platKey]) {
+                acc.searchByPlatform[platKey] = { incomplete: false, remaining: null, cooldownStopped: false }
+            }
+            return acc.searchByPlatform[platKey]
+        }
+
         if (entry.title === 'SEARCH-COOLDOWN' && msgText.includes('提前停止本轮搜索')) {
             const acc = ensureAccount(state, accountEmailForEntry(state, entry))
             if (acc) {
-                acc.searchCooldownStopped = true
-                acc.searchIncomplete = true
+                const ps = getPlatState(acc)
+                ps.cooldownStopped = true
+                ps.incomplete = true
+                recomputeAccountSearchStatus(acc)
             }
             return 'search-cooldown'
         }
+        if (entry.title === 'SEARCH-DIAG' && msgText.includes('立即停止本轮搜索')) {
+            const acc = ensureAccount(state, accountEmailForEntry(state, entry))
+            if (acc) {
+                const ps = getPlatState(acc)
+                ps.incomplete = true
+                recomputeAccountSearchStatus(acc)
+            }
+            return 'search-incomplete'
+        }
         if (entry.title === 'SEARCH-BING') {
-            if (msgText.startsWith('本轮搜索未获得积分')) {
+            if (
+                msgText.startsWith('本轮搜索未获得积分') ||
+                msgText.startsWith('检测到人机验证') ||
+                msgText.includes('搜索上限但积分仍有缺口') ||
+                msgText.includes('搜索无 IG/未得分，中止') ||
+                msgText.includes('次搜索未得分，中止')
+            ) {
                 const acc = ensureAccount(state, accountEmailForEntry(state, entry))
                 if (acc) {
+                    const ps = getPlatState(acc)
                     const remMatch = msgText.match(/remaining=(\d+)/)
-                    acc.searchIncomplete = true
-                    if (remMatch) acc.searchRemaining = Number(remMatch[1])
+                    ps.incomplete = true
+                    if (remMatch) ps.remaining = Number(remMatch[1])
+                    recomputeAccountSearchStatus(acc)
                 }
                 return 'search-incomplete'
             }
-            if (msgText.startsWith('必应搜索完成')) {
+            if (msgText.startsWith('必应搜索完成') || msgText.startsWith('Bing 搜索完成')) {
                 const acc = ensureAccount(state, accountEmailForEntry(state, entry))
                 if (acc) {
+                    const ps = getPlatState(acc)
                     const gained = firstNumericField(msgText, ['获得积分', 'pointsGained'])
                     const rem = firstNumericField(msgText, ['remaining'])
-                    if (rem != null) acc.searchRemaining = rem
+                    if (rem != null) ps.remaining = rem
                     if (gained === 0 && rem != null && rem > 0) {
-                        acc.searchIncomplete = true
+                        ps.incomplete = true
                     } else if (rem === 0) {
-                        acc.searchIncomplete = false
-                        acc.searchCooldownStopped = false
+                        ps.incomplete = false
+                        ps.cooldownStopped = false
                     }
+                    recomputeAccountSearchStatus(acc)
                 }
                 return 'search-complete'
             }
@@ -502,6 +638,7 @@ export function applyLogToRunState(state, entry) {
                 state.version = m[1]
                 state.accountsTotal = Number(m[2])
                 state.clusters = Number(m[3])
+                state.totals = null
                 state.finished = false
                 state.pendingDelay = null
                 return 'run-start'
@@ -512,13 +649,10 @@ export function applyLogToRunState(state, entry) {
             if ((m = msg.match(RE.accountStart))) {
                 const acc = ensureAccount(state, m[1])
                 if (acc) {
+                    resetAccountForNewRun(acc)
                     acc.geoLocale = m[2].trim()
                     acc.locale = m[3] || null
                     acc.cachedRegion = m[4] || null
-                    acc.searchIncomplete = false
-                    acc.searchRemaining = null
-                    acc.searchCooldownStopped = false
-                    if (acc.edgeBrowsing) acc.edgeBrowsing.waitingForBackground = false
                 }
                 state.currentEmail = acc ? acc.email : m[1]
                 if (entry.user) {
@@ -583,6 +717,31 @@ export function applyLogToRunState(state, entry) {
             }
             break
 
+        case 'ENABLE-STREAK-PROTECTION': {
+            const acc = ensureAccount(state, accountEmailForEntry(state, entry))
+            if (!acc) break
+            const remDays = numericField(msg, 'remainingDays')
+            if (msg.includes('streakProtectionEnabled=true') || msg.startsWith('连击保护已启用')) {
+                acc.streakProtection = {
+                    enabled: true,
+                    remainingDays: remDays ?? acc.streakProtection?.remainingDays ?? null,
+                    streakCounter: acc.streakProtection?.streakCounter ?? null,
+                    updatedAt: eventTime(entry)
+                }
+                return 'streak-protection'
+            }
+            if (msg.startsWith('没有剩余的保护天数')) {
+                acc.streakProtection = {
+                    enabled: false,
+                    remainingDays: 0,
+                    streakCounter: acc.streakProtection?.streakCounter ?? null,
+                    updatedAt: eventTime(entry)
+                }
+                return 'streak-protection'
+            }
+            break
+        }
+
         case 'ACCOUNT-END':
             if ((m = msg.match(RE.accountEnd))) {
                 const acc = ensureAccount(state, m[1])
@@ -591,6 +750,8 @@ export function applyLogToRunState(state, entry) {
                     acc.initialPoints = Number(m[3])
                     acc.finalPoints = Number(m[4])
                     acc.durationSeconds = Number(m[5])
+                    acc.skipped = false
+                    acc.error = null
                     if (acc.searchIncomplete) {
                         acc.partial = true
                         acc.success = false

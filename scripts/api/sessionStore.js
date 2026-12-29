@@ -125,6 +125,10 @@ function toSession(row) {
     }
 }
 
+function isNoSuchTableError(error) {
+    return /no such table/i.test(String(error?.message ?? error ?? ''))
+}
+
 export function listStoredSessions(projectRoot, sessionPath) {
     const { dbPath, exists } = resolveSessionDb(projectRoot, sessionPath)
     if (!exists) {
@@ -146,6 +150,11 @@ export function listStoredSessions(projectRoot, sessionPath) {
             count: rows.length,
             accounts: new Set(rows.map(row => row.email.toLowerCase())).size
         }
+    } catch (error) {
+        if (isNoSuchTableError(error)) {
+            return { databaseExists: true, sessions: [], count: 0, accounts: 0 }
+        }
+        throw error
     } finally {
         closeDatabase(db)
     }
@@ -157,9 +166,15 @@ export function deleteStoredSessions(projectRoot, sessionPath, email) {
 
     const db = openDatabase(dbPath, false)
     try {
-        const matches = db
-            .prepare('SELECT email, platform FROM sessions WHERE LOWER(email) = LOWER(?) ORDER BY platform')
-            .all(email)
+        let matches
+        try {
+            matches = db
+                .prepare('SELECT email, platform FROM sessions WHERE LOWER(email) = LOWER(?) ORDER BY platform')
+                .all(email)
+        } catch (error) {
+            if (isNoSuchTableError(error)) return { found: false, removed: 0, email, platforms: [] }
+            throw error
+        }
 
         if (!matches.length) return { found: false, removed: 0, email, platforms: [] }
 
@@ -204,87 +219,121 @@ export function pruneStoredSessions(projectRoot, sessionPath, options = {}) {
 
     const db = openDatabase(dbPath, false)
     try {
-        const columns = db.prepare('PRAGMA table_info(sessions)').all()
-        if (!columns.some(col => col.name === 'pruned_at')) {
-            db.exec('ALTER TABLE sessions ADD COLUMN pruned_at INTEGER')
-        }
-
-        const rows = db.prepare('SELECT email, platform, storage_state, pruned_at FROM sessions').all()
-        const updateStmt = db.prepare(
-            'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE email = ? AND platform = ?'
-        )
-
+        let sessionsScanned = 0
         let sessionsUpdated = 0
         let expiredCookiesRemoved = 0
         let nonEssentialCookiesRemoved = 0
         let nonEssentialOriginsRemoved = 0
         let anyWrite = false
 
-        for (const row of rows) {
-            if (!row.storage_state) continue
-            let parsed
-            try {
-                parsed = JSON.parse(row.storage_state)
-            } catch {
-                continue
+        db.exec('BEGIN IMMEDIATE')
+        try {
+            const columns = db.prepare('PRAGMA table_info(sessions)').all()
+            if (!columns.length) {
+                db.exec('ROLLBACK')
+                return {
+                    databaseExists: true,
+                    sessionsScanned: 0,
+                    sessionsUpdated: 0,
+                    expiredCookiesRemoved: 0,
+                    nonEssentialCookiesRemoved: 0,
+                    nonEssentialOriginsRemoved: 0
+                }
             }
-            if (!parsed || !Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) continue
+            if (!columns.some(col => col.name === 'pruned_at')) {
+                db.exec('ALTER TABLE sessions ADD COLUMN pruned_at INTEGER')
+            }
 
-            const unexpiredCookies = parsed.cookies.filter(
-                c => c.expires === -1 || !Number.isFinite(c.expires) || c.expires > nowSec
+            const rows = db.prepare('SELECT email, platform, storage_state, pruned_at, updated_at FROM sessions').all()
+            sessionsScanned = rows.length
+            const updateStmt = db.prepare(
+                'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE email = ? AND platform = ? AND updated_at = ?'
             )
-            const expRemoved = parsed.cookies.length - unexpiredCookies.length
 
-            const nonEssentialCookies = unexpiredCookies.filter(c => !isEssentialSessionDomain(c.domain)).length
-            const nonEssentialOrigins = parsed.origins.filter(o => !isEssentialSessionOrigin(o.origin)).length
-            const hasNonEssential = nonEssentialCookies > 0 || nonEssentialOrigins > 0
-            const hasValidPrunedAt = row.pruned_at !== null && Number.isFinite(Number(row.pruned_at))
-            const prevPrunedAt = hasValidPrunedAt ? Number(row.pruned_at) : null
-            const intervalDue = prevPrunedAt !== null && now - prevPrunedAt >= intervalMs
-            const exceededLimits = nonEssentialCookies > maxCookies || nonEssentialOrigins > maxOrigins
-            const shouldPruneNonEssential = hasNonEssential && (force || intervalDue || exceededLimits)
+            for (const row of rows) {
+                if (!row.storage_state) continue
+                let parsed
+                try {
+                    parsed = JSON.parse(row.storage_state)
+                } catch {
+                    continue
+                }
+                if (!parsed || !Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) continue
 
-            let finalCookies = unexpiredCookies
-            let finalOrigins = parsed.origins
-            let neCookiesRemoved = 0
-            let neOriginsRemoved = 0
-            let nextPrunedAt = prevPrunedAt !== null ? prevPrunedAt : now
-
-            if (shouldPruneNonEssential) {
-                finalCookies = unexpiredCookies.filter(c => isEssentialSessionDomain(c.domain))
-                finalOrigins = parsed.origins.filter(o => isEssentialSessionOrigin(o.origin))
-                neCookiesRemoved = unexpiredCookies.length - finalCookies.length
-                neOriginsRemoved = parsed.origins.length - finalOrigins.length
-                nextPrunedAt = now
-            }
-
-            const changed = expRemoved > 0 || neCookiesRemoved > 0 || neOriginsRemoved > 0
-            const prunedAtChanged = prevPrunedAt === null || nextPrunedAt !== prevPrunedAt
-
-            if (changed || prunedAtChanged) {
-                updateStmt.run(
-                    JSON.stringify({ ...parsed, cookies: finalCookies, origins: finalOrigins }),
-                    nextPrunedAt,
-                    row.email,
-                    row.platform
+                const unexpiredCookies = parsed.cookies.filter(
+                    c => c.expires === -1 || !Number.isFinite(c.expires) || c.expires > nowSec
                 )
-                anyWrite = true
-                if (changed) sessionsUpdated++
-                expiredCookiesRemoved += expRemoved
-                nonEssentialCookiesRemoved += neCookiesRemoved
-                nonEssentialOriginsRemoved += neOriginsRemoved
+                const expRemoved = parsed.cookies.length - unexpiredCookies.length
+
+                const nonEssentialCookies = unexpiredCookies.filter(c => !isEssentialSessionDomain(c.domain)).length
+                const nonEssentialOrigins = parsed.origins.filter(o => !isEssentialSessionOrigin(o.origin)).length
+                const hasNonEssential = nonEssentialCookies > 0 || nonEssentialOrigins > 0
+                const hasValidPrunedAt = row.pruned_at !== null && Number.isFinite(Number(row.pruned_at))
+                const prevPrunedAt = hasValidPrunedAt ? Number(row.pruned_at) : null
+                const intervalDue = prevPrunedAt !== null && now - prevPrunedAt >= intervalMs
+                const exceededLimits = nonEssentialCookies > maxCookies || nonEssentialOrigins > maxOrigins
+                const shouldPruneNonEssential = hasNonEssential && (force || intervalDue || exceededLimits)
+
+                let finalCookies = unexpiredCookies
+                let finalOrigins = parsed.origins
+                let neCookiesRemoved = 0
+                let neOriginsRemoved = 0
+                let nextPrunedAt = prevPrunedAt !== null ? prevPrunedAt : now
+
+                if (shouldPruneNonEssential) {
+                    finalCookies = unexpiredCookies.filter(c => isEssentialSessionDomain(c.domain))
+                    finalOrigins = parsed.origins.filter(o => isEssentialSessionOrigin(o.origin))
+                    neCookiesRemoved = unexpiredCookies.length - finalCookies.length
+                    neOriginsRemoved = parsed.origins.length - finalOrigins.length
+                    nextPrunedAt = now
+                }
+
+                const changed = expRemoved > 0 || neCookiesRemoved > 0 || neOriginsRemoved > 0
+                const prunedAtChanged = prevPrunedAt === null || nextPrunedAt !== prevPrunedAt
+
+                if (changed || prunedAtChanged) {
+                    updateStmt.run(
+                        JSON.stringify({ ...parsed, cookies: finalCookies, origins: finalOrigins }),
+                        nextPrunedAt,
+                        row.email,
+                        row.platform,
+                        row.updated_at
+                    )
+                    anyWrite = true
+                    if (changed) sessionsUpdated++
+                    expiredCookiesRemoved += expRemoved
+                    nonEssentialCookiesRemoved += neCookiesRemoved
+                    nonEssentialOriginsRemoved += neOriginsRemoved
+                }
             }
+
+            db.exec('COMMIT')
+        } catch (error) {
+            try {
+                db.exec('ROLLBACK')
+            } catch {}
+            if (isNoSuchTableError(error)) {
+                return {
+                    databaseExists: true,
+                    sessionsScanned: 0,
+                    sessionsUpdated: 0,
+                    expiredCookiesRemoved: 0,
+                    nonEssentialCookiesRemoved: 0,
+                    nonEssentialOriginsRemoved: 0
+                }
+            }
+            throw error
         }
 
         if (anyWrite) {
             try {
-                db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+                db.exec('PRAGMA wal_checkpoint(PASSIVE)')
             } catch {}
         }
 
         return {
             databaseExists: true,
-            sessionsScanned: rows.length,
+            sessionsScanned,
             sessionsUpdated,
             expiredCookiesRemoved,
             nonEssentialCookiesRemoved,

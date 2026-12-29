@@ -115,7 +115,7 @@ const WebhookSchema = z.object({
         .object({
             enabled: z.boolean().optional(),
             botToken: z.string(),
-            chatId: z.string()
+            chatId: z.union([z.string(), z.number().transform(v => String(v))])
         })
         .optional(),
     pushplus: z
@@ -137,7 +137,13 @@ const WebhookSchema = z.object({
     clawbot: z
         .object({
             enabled: z.boolean().optional(),
-            authFile: z.string().optional()
+            authFile: z
+                .string()
+                .optional()
+                .refine(
+                    val => val === undefined || val.trim() === '' || isSafeRelativeSessionPath(val),
+                    'clawbot.authFile must be a relative path inside the project without ".." traversal'
+                )
         })
         .optional(),
     webhookLogFilter: LogFilterSchema
@@ -176,7 +182,7 @@ export const ConfigSchema = z.object({
     contintueOnBotWarning: z.boolean().default(false),
     skipNonPointTasks: z.boolean().default(true),
     prewarmDesktopLogin: z.boolean().default(false),
-    accountDelay: DelaySchema.default({ min: '1min', max: '3min' }),
+    accountDelay: DelaySchema.default({ min: '5min', max: '12min' }),
     workers: z.object({
         doDailySet: z.boolean(),
         doMorePromotions: z.boolean(),
@@ -205,7 +211,7 @@ export const ConfigSchema = z.object({
         runOnZeroPoints: z.boolean().default(false),
         maxBonusSearches: z.number().default(110),
         parallelSearching: z.boolean(),
-        clusterSearch: z.boolean().default(true),
+        clusterSearch: z.boolean().default(false),
         queryEngines: z.array(QueryEngineSchema),
         searchResultVisitTime: NumberOrString,
         searchDelay: DelaySchema,
@@ -232,7 +238,7 @@ export const ConfigSchema = z.object({
     consoleLogFilter: LogFilterSchema,
     webhook: WebhookSchema,
     humanize: HumanizeSchema.optional()
-})
+}).passthrough()
 
 const AccountProxySchema = z
     .object({
@@ -328,7 +334,7 @@ const defaultConfig: Config = {
     contintueOnBotWarning: false,
     skipNonPointTasks: true,
     prewarmDesktopLogin: false,
-    accountDelay: { min: '1min', max: '3min' },
+    accountDelay: { min: '5min', max: '12min' },
     workers: {
         doDailySet: true,
         doMorePromotions: true,
@@ -348,18 +354,18 @@ const defaultConfig: Config = {
         searchOnBing: true
     },
     searchOnBingLocalQueries: false,
-    globalTimeout: '30sec',
+    globalTimeout: '50sec',
     searchSettings: {
         scrollRandomResults: true,
         clickRandomResults: true,
         runOnZeroPoints: false,
         maxBonusSearches: 110,
-        parallelSearching: true,
-        clusterSearch: true,
-        queryEngines: ['google', 'wikipedia', 'wikirandom', 'hackernews', 'reddit', 'local'],
-        searchResultVisitTime: '10sec',
-        searchDelay: { min: '30sec', max: '1min' },
-        readDelay: { min: '30sec', max: '1min' },
+        parallelSearching: false,
+        clusterSearch: false,
+        queryEngines: ['china', 'local'],
+        searchResultVisitTime: '12sec',
+        searchDelay: { min: '25sec', max: '60sec' },
+        readDelay: { min: '25sec', max: '55sec' },
         chinaApi: { appkey: '' }
     },
     experimental: {
@@ -369,7 +375,7 @@ const defaultConfig: Config = {
         edgeBrowsing: false
     },
     debugLogs: false,
-    proxy: { queryEngine: true, ignoreCertificateErrors: false },
+    proxy: { queryEngine: false, ignoreCertificateErrors: false },
     consoleLogFilter: {
         enabled: false,
         mode: 'whitelist',
@@ -378,9 +384,18 @@ const defaultConfig: Config = {
         regexPatterns: []
     },
     webhook: {
+        telegram: {
+            enabled: false,
+            botToken: '',
+            chatId: ''
+        },
         serverchan: {
             enabled: false,
             sendKey: ''
+        },
+        clawbot: {
+            enabled: false,
+            authFile: ''
         },
         webhookLogFilter: {
             enabled: false,

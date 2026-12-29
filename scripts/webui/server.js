@@ -66,7 +66,10 @@ ensureLocalConfigFiles()
 try {
     pruneOldLogs(PROJECT_ROOT, 14)
     pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
-    pruneStoredSessions(PROJECT_ROOT, loadConfigSafe(PROJECT_ROOT)?.data?.sessionPath || 'sessions')
+    // 启动时仅在无后台任务持锁时清理会话库，避免与正在登录/运行的计划任务并发写冲突
+    if (!readActiveRunLock(PROJECT_ROOT)) {
+        pruneStoredSessions(PROJECT_ROOT, loadConfigSafe(PROJECT_ROOT)?.data?.sessionPath || 'sessions')
+    }
 } catch {}
 
 const cliArgs = parseArgs(process.argv.slice(2), { boolean: ['help'] })
@@ -118,6 +121,7 @@ function createAsyncQueue() {
 
 const runEnvWrite = createAsyncQueue()
 const runConfigWrite = createAsyncQueue()
+const runGuardWrite = createAsyncQueue()
 let startingRun = false
 
 let pkgVersion = '0.0.0'
@@ -139,9 +143,11 @@ const pm = new ProcessManager({
 })
 
 let currentConsoleRunAccounts = []
+let currentConsoleRunDateKey = null
 
-// 控制台子进程结束时：按账号精准更新今日完成状态，并释放控制台互斥锁
+// 控制台子进程结束时：按账号精准更新今日完成状态，在持锁期内清理会话后再释放互斥锁
 pm.on('exit', lastExit => {
+    const runDateKey = currentConsoleRunDateKey || todayKey()
     try {
         const allAccounts = getActiveAccounts(PROJECT_ROOT)
         const summarized = summarizeRunState(pm.runState)
@@ -152,6 +158,7 @@ pm.on('exit', lastExit => {
             const stat = byEmail.get(acc.email.toLowerCase())
             if (stat?.success === true && stat?.skipped !== true && stat?.searchIncomplete !== true) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                    dateKey: runDateKey,
                     collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
                     balance: stat.finalPoints ?? stat.live?.balance ?? null
                 })
@@ -161,7 +168,14 @@ pm.on('exit', lastExit => {
         const hasSearchIncomplete = currentConsoleRunAccounts.some(
             acc => byEmail.get(acc.email.toLowerCase())?.searchIncomplete === true
         )
-        if (lastExit?.code === 0 && marked === 0 && currentConsoleRunAccounts.length > 0 && !hasGlobalBotWarn && !hasSearchIncomplete) {
+        if (
+            lastExit?.code === 0 &&
+            summarized.finished === true &&
+            marked === 0 &&
+            currentConsoleRunAccounts.length > 0 &&
+            !hasGlobalBotWarn &&
+            !hasSearchIncomplete
+        ) {
             for (const acc of currentConsoleRunAccounts) {
                 const stat = byEmail.get(acc.email.toLowerCase())
                 const hasBotWarn =
@@ -172,21 +186,23 @@ pm.on('exit', lastExit => {
                     /Fraud_UserWarning/i.test(String(stat?.error || ''))
                 if (!hasBotWarn) {
                     markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                        dateKey: runDateKey,
                         collected: stat?.live?.gained ?? 0,
                         balance: stat?.live?.balance ?? null
                     })
                 }
             }
         }
-        syncGlobalLastSuccess(PROJECT_ROOT, allAccounts)
+        syncGlobalLastSuccess(PROJECT_ROOT, allAccounts, runDateKey)
     } catch {}
     currentConsoleRunAccounts = []
-    releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+    currentConsoleRunDateKey = null
     try {
         pruneOldLogs(PROJECT_ROOT, 14)
         pruneOldDiagnostics(PROJECT_ROOT, 14, 20)
         pruneStoredSessions(PROJECT_ROOT, loadConfigSafe(PROJECT_ROOT)?.data?.sessionPath || 'sessions')
     } catch {}
+    releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
     broadcastSse('status', getEffectiveStatusPayload('console-exit'))
 })
 
@@ -233,8 +249,11 @@ const guardTracker = {
                 ? activeLock.logFile
                 : getGuardLogPath(PROJECT_ROOT, dateKey)
 
-        if (this.dateKey !== dateKey || this.logPath !== targetPath) {
+        // 仅当追踪的物理日志文件路径切换时才 reset，避免 23:55 启动的任务跨零点后因 dateKey 变化导致重复重放
+        if (this.logPath !== targetPath) {
             this.reset(dateKey, targetPath)
+        } else {
+            this.dateKey = dateKey
         }
 
         const newEntries = []
@@ -253,29 +272,34 @@ const guardTracker = {
             }
 
             if (size > this.offset) {
-                const delta = size - this.offset
-                const readLen = Math.min(delta, GUARD_LOG_READ_CHUNK_BYTES)
-                const buf = Buffer.allocUnsafe(readLen)
                 let fd = null
                 try {
                     fd = fs.openSync(targetPath, 'r')
-                    const bytesRead = fs.readSync(fd, buf, 0, readLen, this.offset)
-                    this.offset += bytesRead
-                    const chunk = this.partial + this.decoder.write(buf.subarray(0, bytesRead))
-                    const parts = chunk.split('\n')
-                    this.partial = parts.pop() ?? ''
+                    let rounds = 0
+                    while (this.offset < size && rounds < 20) {
+                        rounds++
+                        const delta = size - this.offset
+                        const readLen = Math.min(delta, GUARD_LOG_READ_CHUNK_BYTES)
+                        const buf = Buffer.allocUnsafe(readLen)
+                        const bytesRead = fs.readSync(fd, buf, 0, readLen, this.offset)
+                        if (bytesRead <= 0) break
+                        this.offset += bytesRead
+                        const chunk = this.partial + this.decoder.write(buf.subarray(0, bytesRead))
+                        const parts = chunk.split('\n')
+                        this.partial = parts.pop() ?? ''
 
-                    for (const rawLine of parts) {
-                        const line = rawLine.replace(/\r$/, '')
-                        if (!line.trim()) continue
-                        const entry = parseLogLine(line, 'guard')
-                        entry.id = `guard:${++this.seq}`
-                        entry.receivedAt = new Date().toISOString()
-                        this.logs.push(entry)
-                        if (this.logs.length > this.maxLogs) this.logs.shift()
-                        const milestone = applyLogToRunState(this.runState, entry)
-                        if (milestone) pointChanged = true
-                        newEntries.push(entry)
+                        for (const rawLine of parts) {
+                            const line = rawLine.replace(/\r$/, '')
+                            if (!line.trim()) continue
+                            const entry = parseLogLine(line, 'guard')
+                            entry.id = `guard:${++this.seq}`
+                            entry.receivedAt = new Date().toISOString()
+                            this.logs.push(entry)
+                            if (this.logs.length > this.maxLogs) this.logs.shift()
+                            const milestone = applyLogToRunState(this.runState, entry)
+                            if (milestone) pointChanged = true
+                            newEntries.push(entry)
+                        }
                     }
                 } catch {} finally {
                     if (fd !== null) {
@@ -398,8 +422,16 @@ function getEffectivePointsPayload() {
     if (extLock) {
         return guardTracker.getPoints(extLock)
     }
-    if (pm.getHistory().length === 0 && guardTracker.logs.length > 0) {
-        return guardTracker.getPoints(null)
+    if (guardTracker.logs.length > 0) {
+        const pmHistory = pm.getHistory()
+        if (pmHistory.length === 0) {
+            return guardTracker.getPoints(null)
+        }
+        const lastPmAt = Date.parse(pmHistory[0]?.endedAt || '') || 0
+        const lastGuardLogAt = Date.parse(guardTracker.logs[guardTracker.logs.length - 1]?.receivedAt || '') || 0
+        if (lastGuardLogAt > lastPmAt) {
+            return guardTracker.getPoints(null)
+        }
     }
     return { source: 'console', ...pm.getPoints() }
 }
@@ -960,8 +992,9 @@ function handleSse(req, res) {
     })
     res.flushHeaders?.()
 
+    // 先将增量日志推送给已连接的旧客户端，再把当前新连接加入并补发最近历史，避免吞日志或重复推送
+    guardTracker.sync({ emit: sseClients.size > 0 })
     sseClients.add(res)
-    guardTracker.sync({ emit: false })
 
     let cleaned = false
     let timer = null
@@ -1171,7 +1204,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (method === 'GET' && pathname === '/api/health') {
-            guardTracker.sync({ emit: false })
+            guardTracker.sync({ emit: sseClients.size > 0 })
             const eff = getEffectiveStatusPayload('health')
             return sendJson(res, 200, {
                 ok: true,
@@ -1186,7 +1219,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (method === 'GET' && pathname === '/api/overview') {
-            guardTracker.sync({ emit: false })
+            guardTracker.sync({ emit: sseClients.size > 0 })
             const rawAccounts = getActiveAccounts(PROJECT_ROOT)
             const sessions = getSessions()
             const guard = loadGuardConfig(PROJECT_ROOT)
@@ -1432,41 +1465,59 @@ const server = http.createServer(async (req, res) => {
 
         if (method === 'PUT' && pathname === '/api/guard') {
             const body = await readJsonBody(req)
-            if (body.expectedCountry !== undefined) {
-                const c = String(body.expectedCountry || '').trim().toUpperCase()
+            const allowedGuardKeys = [
+                'enabled',
+                'expectedCountry',
+                'enforceCountryCheck',
+                'allowBypassWhenIpCheckOffline',
+                'skipIfCompletedToday',
+                'requireSavedSessionWhenPasswordless',
+                'bootDelayMinutes',
+                'notifyOnFinish',
+                'notifyOnGuardBlock'
+            ]
+            const safePatch = {}
+            for (const k of allowedGuardKeys) {
+                if (body[k] !== undefined) safePatch[k] = body[k]
+            }
+            if (safePatch.expectedCountry !== undefined) {
+                const c = String(safePatch.expectedCountry || '').trim().toUpperCase()
                 if (!/^[A-Z]{2}$/.test(c)) {
                     return sendJson(res, 400, { error: '期望出口国家码必须是两位大写字母，例如 CN 或 US。' })
                 }
             }
-            if (body.bootDelayMinutes !== undefined) {
-                const d = Number(body.bootDelayMinutes)
+            if (safePatch.bootDelayMinutes !== undefined) {
+                const d = Number(safePatch.bootDelayMinutes)
                 if (!Number.isFinite(d) || d < 0 || d > 60) {
                     return sendJson(res, 400, { error: '开机延迟分钟数必须是 0~60 之间的数字。' })
                 }
             }
-            const prevGuard = loadGuardConfig(PROJECT_ROOT)
-            const saved = saveGuardConfig(body, PROJECT_ROOT)
-            let taskSynced = false
-            let taskSyncError = null
-            if (saved.bootDelayMinutes !== prevGuard.bootDelayMinutes) {
-                const task = await queryScheduledTask()
-                if (task?.installed) {
-                    try {
-                        await runPowerShellScript('install-task.ps1', [
-                            '-DelayMinutes',
-                            String(saved.bootDelayMinutes)
-                        ])
-                        taskSynced = true
-                        pm.note(
-                            'info',
-                            `[定时任务] 检测到延迟变更为 ${saved.bootDelayMinutes} 分钟，已自动同步更新 Windows 开机任务。`
-                        )
-                    } catch (syncErr) {
-                        taskSyncError = syncErr instanceof Error ? syncErr.message : String(syncErr)
-                        pm.note('warn', `[定时任务] 自动同步延迟失败（护栏配置已保存）：${taskSyncError}`)
+            const { saved, taskSynced, taskSyncError } = await runGuardWrite(async () => {
+                const prevGuard = loadGuardConfig(PROJECT_ROOT)
+                const nextSaved = saveGuardConfig(safePatch, PROJECT_ROOT)
+                let synced = false
+                let syncErr = null
+                if (nextSaved.bootDelayMinutes !== prevGuard.bootDelayMinutes) {
+                    const task = await queryScheduledTask()
+                    if (task?.installed) {
+                        try {
+                            await runPowerShellScript('install-task.ps1', [
+                                '-DelayMinutes',
+                                String(nextSaved.bootDelayMinutes)
+                            ])
+                            synced = true
+                            pm.note(
+                                'info',
+                                `[定时任务] 检测到延迟变更为 ${nextSaved.bootDelayMinutes} 分钟，已自动同步更新 Windows 开机任务。`
+                            )
+                        } catch (errSync) {
+                            syncErr = errSync instanceof Error ? errSync.message : String(errSync)
+                            pm.note('warn', `[定时任务] 自动同步延迟失败（护栏配置已保存）：${syncErr}`)
+                        }
                     }
                 }
-            }
+                return { saved: nextSaved, taskSynced: synced, taskSyncError: syncErr }
+            })
             pm.note(
                 'info',
                 `已保存防误触护栏配置（默认国家=${saved.expectedCountry}，开机延迟=${saved.bootDelayMinutes}分钟）。`
@@ -1576,6 +1627,7 @@ const server = http.createServer(async (req, res) => {
                         accountsToRun.map(a => a.slot)
                     )
                     currentConsoleRunAccounts = accountsToRun.map(a => ({ slot: a.slot, email: a.email }))
+                    currentConsoleRunDateKey = todayKey()
                     const info = pm.start({ env: envOverrides })
                     if (info.pid) {
                         updateRunLock({ childPid: info.pid }, { projectRoot: PROJECT_ROOT, expectedPid: process.pid })
@@ -1588,6 +1640,7 @@ const server = http.createServer(async (req, res) => {
                     })
                 } catch (err) {
                     currentConsoleRunAccounts = []
+                    currentConsoleRunDateKey = null
                     releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
                     throw err
                 }
@@ -1603,15 +1656,16 @@ const server = http.createServer(async (req, res) => {
                 return sendJson(res, 202, { ok: true, stopping: true, source: 'console' })
             }
             const extLock = getExternalGuardLock()
-            if (extLock && extLock.source === 'guard') {
-                const resStop = await stopExternalGuard(PROJECT_ROOT)
+            if (extLock && (extLock.source === 'guard' || (extLock.source === 'console' && extLock.pid !== process.pid))) {
+                const resStop = await stopExternalGuard(PROJECT_ROOT, { allowOrphanConsole: true })
+                const label = extLock.source === 'guard' ? '后台开机定时任务' : '残留控制台运行任务'
                 pm.note(
                     'warn',
-                    `[控制台] 已强制停止后台开机定时任务（PID ${resStop.pid}${resStop.childPid ? ` / 子进程 ${resStop.childPid}` : ''}）。`
+                    `[控制台] 已强制停止${label}（PID ${resStop.pid}${resStop.childPid ? ` / 子进程 ${resStop.childPid}` : ''}）。`
                 )
                 guardTracker.sync({ emit: true })
                 broadcastSse('status', getEffectiveStatusPayload('external-guard-stopped'))
-                return sendJson(res, 200, { ok: true, stopping: true, source: 'guard', ...resStop })
+                return sendJson(res, 200, { ok: true, stopping: true, source: extLock.source, ...resStop })
             }
             return sendJson(res, 409, { error: '当前没有正在运行的任务。', code: 'NOT_RUNNING' })
         }
@@ -1686,10 +1740,95 @@ const server = http.createServer(async (req, res) => {
     }
 })
 
+let shuttingDown = false
+async function gracefulExit(exitCode = 0) {
+    if (shuttingDown) return
+    shuttingDown = true
+    for (const client of [...sseClients]) {
+        sseClients.delete(client)
+        try {
+            if (!client.writableEnded && !client.destroyed) client.end()
+        } catch {}
+        try {
+            client.destroy?.()
+        } catch {}
+    }
+    if (pm.getStatus().state !== 'idle') {
+        await Promise.race([
+            pm.stop({ force: true }).catch(() => {}),
+            new Promise(r => setTimeout(r, 800))
+        ])
+    }
+    if (loginChild && !loginChild.killed) {
+        if (loginChild.pid) {
+            await Promise.race([
+                stopProcessTree(loginChild.pid).catch(() => {}),
+                new Promise(r => setTimeout(r, 800))
+            ])
+        }
+        try {
+            if (!loginChild.killed) loginChild.kill()
+        } catch {}
+    }
+    releaseRunLock({ projectRoot: PROJECT_ROOT, expectedPid: process.pid, expectedSource: 'console' })
+    const forceTimer = setTimeout(() => process.exit(exitCode), 1200)
+    forceTimer.unref?.()
+    server.close(() => process.exit(exitCode))
+    server.closeAllConnections?.()
+}
+
+process.once('SIGINT', () => {
+    void gracefulExit(0)
+})
+process.once('SIGTERM', () => {
+    void gracefulExit(0)
+})
+
+function probeExistingConsole(port) {
+    return new Promise(resolve => {
+        const req = http.get(
+            {
+                host: HOST,
+                port,
+                path: '/api/health',
+                timeout: 1500
+            },
+            res => {
+                let body = ''
+                res.setEncoding('utf8')
+                res.on('data', chunk => {
+                    body += chunk
+                })
+                res.on('end', () => {
+                    try {
+                        const parsed = JSON.parse(body)
+                        resolve(res.statusCode === 200 && parsed?.ok === true && typeof parsed?.version === 'string')
+                    } catch {
+                        resolve(false)
+                    }
+                })
+            }
+        )
+        req.on('error', () => resolve(false))
+        req.on('timeout', () => {
+            req.destroy()
+            resolve(false)
+        })
+    })
+}
+
 server.on('error', err => {
     if (err.code === 'EADDRINUSE') {
-        console.log(`[webui] 端口 ${PORT} 已在运行，直接复用现有实例。`)
-        process.exit(0)
+        void probeExistingConsole(PORT).then(isConsole => {
+            if (isConsole) {
+                console.log(`[webui] 端口 ${PORT} 已在运行本控制台，直接复用现有实例。`)
+                process.exit(0)
+            } else {
+                console.error(`[webui] 端口 ${PORT} 已被其他程序占用（非本控制台服务），请改用 --port 指定端口或释放占用。`)
+                process.exit(1)
+            }
+        })
+        return
     }
     console.error('[webui] 启动失败:', err)
     process.exit(1)

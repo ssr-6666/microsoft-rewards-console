@@ -36,6 +36,41 @@ export default class BrowserFunc {
         this.flyoutLoggedPlatforms.clear()
     }
 
+    public getRewardsDeploymentId(): string {
+        return this.rewardsDeploymentId
+    }
+
+    public setRewardsDeploymentId(id: string): void {
+        this.rewardsDeploymentId = id
+    }
+
+    private shouldPreferPageRequest(): boolean {
+        const account = this.bot.currentAccount
+        return Boolean(account?.proxy?.url && !account.proxy.proxyHttp)
+    }
+
+    private async requestJsonViaActivePage<T>(
+        url: string,
+        headers: Record<string, string>
+    ): Promise<{ data: T; status: number } | null> {
+        const page = this.getActivePage()
+        if (!page) return null
+        const cleanHeaders = { ...headers }
+        delete cleanHeaders['Cookie']
+        delete cleanHeaders['cookie']
+        const res = await page.request.get(url, { headers: cleanHeaders, timeout: 20000 })
+        const text = await res.text()
+        if (!res.ok()) {
+            const err = new Error(`Request failed with status code ${res.status()} (${url})`) as Error & {
+                status?: number
+            }
+            err.status = res.status()
+            throw err
+        }
+        await this.syncActiveCookies(page, 'PAGE-REQUEST')
+        return { data: JSON.parse(text) as T, status: res.status() }
+    }
+
     async getDashboardData(cookies?: Cookie[]): Promise<DashboardData> {
         const fingerprintHeaders = { ...(this.bot.fingerprint?.headers ?? {}) }
         delete fingerprintHeaders['Cookie']
@@ -69,9 +104,10 @@ export default class BrowserFunc {
                         retries: 0
                     })
 
-                    await this.applyResponseCookies(URLs.rewards.userInfoApi, response.headers['set-cookie'])
-
                     if (response.data && typeof response.data === 'object' && response.data.dashboard) {
+                        if (!cookies) {
+                            await this.applyResponseCookies(URLs.rewards.userInfoApi, response.headers['set-cookie'])
+                        }
                         this.logBotDetectionMetrics(response.data)
                         return response.data
                     }
@@ -118,22 +154,46 @@ export default class BrowserFunc {
         fingerprintHeaders: Record<string, string>
     ): Promise<DashboardData> {
         try {
-            const response = await this.bot.http.request<RewardsFlyoutData>({
-                url: URLs.bing.rewardsFlyoutUserInfo,
-                method: 'GET',
-                headers: {
-                    ...fingerprintHeaders,
-                    Accept: 'application/json',
-                    Cookie: this.buildCookieHeader(this.getCachedCookies(cookies, URLs.bing.rewardsFlyoutUserInfo)),
-                    Referer: `${URLs.bing.origin}/`,
-                    Origin: URLs.bing.origin
-                },
-                retries: 2
-            })
+            let flyoutData: RewardsFlyoutData
+            let setCookieHeader: string[] | string | undefined
 
-            await this.applyResponseCookies(URLs.bing.rewardsFlyoutUserInfo, response.headers['set-cookie'])
+            const viaPage =
+                !cookies && this.shouldPreferPageRequest()
+                    ? await this.requestJsonViaActivePage<RewardsFlyoutData>(URLs.bing.rewardsFlyoutUserInfo, {
+                          ...fingerprintHeaders,
+                          Accept: 'application/json',
+                          Referer: `${URLs.bing.origin}/`,
+                          Origin: URLs.bing.origin
+                      })
+                    : null
 
-            const detection = detectFlyoutBotWarning(response.data)
+            if (viaPage) {
+                flyoutData = viaPage.data
+            } else {
+                const response = await this.bot.http.request<RewardsFlyoutData>({
+                    url: URLs.bing.rewardsFlyoutUserInfo,
+                    method: 'GET',
+                    headers: {
+                        ...fingerprintHeaders,
+                        Accept: 'application/json',
+                        Cookie: this.buildCookieHeader(this.getCachedCookies(cookies, URLs.bing.rewardsFlyoutUserInfo)),
+                        Referer: `${URLs.bing.origin}/`,
+                        Origin: URLs.bing.origin
+                    },
+                    retries: 2
+                })
+                flyoutData = response.data
+                setCookieHeader = response.headers['set-cookie']
+            }
+
+            // 先校验并映射为合法 Rewards 仪表板，确认非匿名访客响应后再回写响应 Cookie；
+            // 且当调用方传入显式 cookies（例如桌面端跨上下文查询）时禁止污染当前平台 Cookie 缓存
+            const mappedDashboard = mapFlyoutToDashboard(flyoutData)
+            if (!cookies && setCookieHeader) {
+                await this.applyResponseCookies(URLs.bing.rewardsFlyoutUserInfo, setCookieHeader)
+            }
+
+            const detection = detectFlyoutBotWarning(flyoutData)
             const platform = this.bot.isMobile ? 'MOBILE' : 'DESKTOP'
             const firstFlyoutOnPlatform = !this.flyoutLoggedPlatforms.has(platform)
             this.flyoutLoggedPlatforms.add(platform)
@@ -150,7 +210,6 @@ export default class BrowserFunc {
                 this.bot.logger.debug(this.bot.isMobile, 'GET-DASHBOARD-DATA', flyoutMsg)
             }
 
-            const mappedDashboard = mapFlyoutToDashboard(response.data)
             this.logBotDetectionMetrics(mappedDashboard)
             return mappedDashboard
         } catch (error) {
@@ -654,11 +713,6 @@ export default class BrowserFunc {
         } finally {
             try {
                 await browser.close()
-
-                if (rootBrowser) {
-                    await rootBrowser.close().catch(() => {})
-                }
-
                 this.bot.logger.info(this.bot.isMobile, 'CLOSE-BROWSER', '所有浏览器资源已关闭。')
             } catch (error) {
                 if (isBrowserClosedError(error)) {
@@ -670,6 +724,10 @@ export default class BrowserFunc {
                         '关闭时遇到错误，但进程仍在退出。'
                     )
                 }
+            } finally {
+                if (rootBrowser) {
+                    await rootBrowser.close().catch(() => {})
+                }
             }
         }
     }
@@ -680,30 +738,37 @@ export default class BrowserFunc {
     }
 
     async getRewardsPageHtml(url: string, route: string): Promise<string | null> {
-        const direct = await this.fetchRewardsHtml(url, route)
-        if (direct !== null) return direct
-
         const page = this.getActivePage()
-        if (!page) return null
 
-        try {
-            const response = await page.request.get(url, { timeout: 20000 })
-            if (response.ok()) {
-                await this.syncActiveCookies(page, 'REWARDS-PAGE')
-                return await response.text()
+        if (!this.shouldPreferPageRequest()) {
+            const direct = await this.fetchRewardsHtml(url, route)
+            if (direct !== null) return direct
+        }
+
+        if (page) {
+            try {
+                const response = await page.request.get(url, { timeout: 20000 })
+                if (response.ok()) {
+                    await this.syncActiveCookies(page, 'REWARDS-PAGE')
+                    return await response.text()
+                }
+
+                this.bot.logger.debug(
+                    this.bot.isMobile,
+                    'REWARDS-PAGE',
+                    `获取 ${route} 失败 | 状态码=${response.status()}`
+                )
+            } catch (error) {
+                this.bot.logger.debug(
+                    this.bot.isMobile,
+                    'REWARDS-PAGE',
+                    `浏览器请求 ${route} 失败 | ${error instanceof Error ? error.message : String(error)}`
+                )
             }
+        }
 
-            this.bot.logger.debug(
-                this.bot.isMobile,
-                'REWARDS-PAGE',
-                `获取 ${route} 失败 | 状态码=${response.status()}`
-            )
-        } catch (error) {
-            this.bot.logger.debug(
-                this.bot.isMobile,
-                'REWARDS-PAGE',
-                `浏览器请求 ${route} 失败 | ${error instanceof Error ? error.message : String(error)}`
-            )
+        if (this.shouldPreferPageRequest()) {
+            return await this.fetchRewardsHtml(url, route)
         }
 
         return null
@@ -712,6 +777,21 @@ export default class BrowserFunc {
     private getCachedCookies(explicitCookies?: Cookie[], targetUrl?: string): Cookie[] {
         const cookies = explicitCookies ?? (this.bot.isMobile ? this.bot.cookies.mobile : this.bot.cookies.desktop)
         return targetUrl ? this.filterCookiesForUrl(cookies, targetUrl) : cookies
+    }
+
+    async checkpointPageSession(page: Page, source = 'SESSION-CHECKPOINT'): Promise<boolean> {
+        if (!page || page.isClosed()) return false
+        try {
+            await this.syncActiveCookies(page, source, true)
+            return true
+        } catch (error) {
+            this.bot.logger.debug(
+                this.bot.isMobile,
+                source,
+                `无法保存页面会话检查点 | 错误=${error instanceof Error ? error.message : String(error)}`
+            )
+            return false
+        }
     }
 
     async checkpointActiveSession(source = 'SESSION-CHECKPOINT'): Promise<boolean> {
@@ -725,17 +805,7 @@ export default class BrowserFunc {
             return false
         }
 
-        try {
-            await this.syncActiveCookies(page, source, true)
-            return true
-        } catch (error) {
-            this.bot.logger.debug(
-                this.bot.isMobile,
-                source,
-                `无法保存活动会话检查点 | 错误=${error instanceof Error ? error.message : String(error)}`
-            )
-            return false
-        }
+        return await this.checkpointPageSession(page, source)
     }
 
     async synchronizeActiveBrowserCookies(source: string, applyCached = false): Promise<boolean> {
@@ -953,8 +1023,10 @@ export default class BrowserFunc {
             const attributeName = (separator < 0 ? attribute : attribute.slice(0, separator)).trim().toLowerCase()
             const attributeValue = separator < 0 ? '' : attribute.slice(separator + 1).trim()
 
-            if (attributeName === 'domain' && attributeValue) domain = attributeValue.toLowerCase()
-            else if (attributeName === 'path' && attributeValue) cookiePath = attributeValue
+            if (attributeName === 'domain' && attributeValue) {
+                const lower = attributeValue.toLowerCase()
+                domain = lower.startsWith('.') ? lower : `.${lower}`
+            } else if (attributeName === 'path' && attributeValue) cookiePath = attributeValue
             else if (attributeName === 'secure') secure = true
             else if (attributeName === 'httponly') httpOnly = true
             else if (attributeName === 'expires' && attributeValue) {
@@ -1019,7 +1091,7 @@ export default class BrowserFunc {
         delete fingerprintHeaders['Cookie']
         delete fingerprintHeaders['cookie']
 
-        const headers = {
+        const headers: Record<string, string> = {
             ...fingerprintHeaders,
             Referer: referer,
             Origin: URLs.rewards.origin,
@@ -1028,6 +1100,29 @@ export default class BrowserFunc {
             'Next-Action': actionId,
             'Next-Router-State-Tree': routerStateTree,
             ...(this.rewardsDeploymentId ? { 'X-Deployment-Id': this.rewardsDeploymentId } : {})
+        }
+
+        const activePage = this.shouldPreferPageRequest() ? this.getActivePage() : null
+        if (activePage) {
+            const pageRes = await activePage.request.post(url, {
+                headers,
+                data: JSON.stringify(body),
+                timeout: 20000
+            })
+            const payload = await pageRes.text()
+            if (!pageRes.ok()) {
+                const err = new Error(`Request failed with status code ${pageRes.status()} (${url})`) as Error & {
+                    status?: number
+                }
+                err.status = pageRes.status()
+                throw err
+            }
+            await this.syncActiveCookies(activePage, 'SERVER-ACTION')
+            return {
+                status: pageRes.status(),
+                acknowledged: this.bot.utils.serverActionAcknowledged(payload),
+                availablePoints: this.bot.browser.react.availablePointsFromPayload(payload)
+            }
         }
 
         const response = await this.bot.http.request({
@@ -1109,9 +1204,9 @@ export default class BrowserFunc {
         const refreshed = await this.refreshEarnSnapshot()
         if (!refreshed) return null
 
-        if (!this.bot.reactSnapshot || refreshed.offers.length >= this.bot.reactSnapshot.offers.length) {
-            this.bot.reactSnapshot = refreshed
-        }
+        this.bot.reactSnapshot = refreshed
+        if (this.bot.isMobile) this.bot.reactSnapshots.mobile = refreshed
+        else this.bot.reactSnapshots.desktop = refreshed
 
         const live = refreshed.offers.find(o => o.offerId === offerId) ?? null
 

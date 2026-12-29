@@ -11,9 +11,12 @@ export const BOT_SCORE_WARNING = 'Fraud_UserWarning_BotScore_UX'
 
 type FlyoutProfileAttributes = Profile['attributes'] & {
     rbs?: string | number
+    RBS?: string | number
     rbs_upd?: string
     SerpBotScore_upd?: string
+    serpbotscore_upd?: string
     AdsBotScore_upd?: string
+    adsbotscore_upd?: string
 }
 
 interface FlyoutProfile extends Omit<Profile, 'attributes'> {
@@ -89,10 +92,19 @@ export function detectFlyoutBotWarning(data: RewardsFlyoutData): FlyoutBotDetect
     const activityAndQuizMax = sumCounterMaximum(counters?.ActivityAndQuiz ?? counters?.activityAndQuiz)
     const dailyPointMax = sumCounterMaximum(counters?.DailyPoint ?? counters?.dailyPoint)
 
+    const attrMap = attributes as Record<string, unknown> | undefined
+    const getAttrCI = (name: string): unknown => {
+        if (!attrMap) return undefined
+        if (attrMap[name] !== undefined) return attrMap[name]
+        const lower = name.toLowerCase()
+        const key = Object.keys(attrMap).find(k => k.toLowerCase() === lower)
+        return key ? attrMap[key] : undefined
+    }
+
     const hasBotProfileMarkers =
-        String(attributes?.rbs ?? '').trim() === '1' &&
-        Boolean(attributes?.SerpBotScore_upd) &&
-        Boolean(attributes?.AdsBotScore_upd)
+        String(getAttrCI('rbs') ?? '').trim() === '1' &&
+        Boolean(getAttrCI('SerpBotScore_upd')) &&
+        Boolean(getAttrCI('AdsBotScore_upd'))
 
     const hasCollapsedActivities =
         activityAndQuizMax === 0 && pcSearchMax !== null && dailyPointMax !== null && dailyPointMax === pcSearchMax
@@ -120,13 +132,25 @@ export function mapFlyoutToDashboard(data: RewardsFlyoutData): DashboardData {
 
     const counters = flyoutStatus.counters ?? {}
     const highValuePromotions = flyout.highValueActionPromotions ?? []
+    const exploreOnBingPromotions = flyout.exploreOnBingPromotions ?? []
     const additionalPromotions = uniquePromotions([
         ...(flyout.edgeHighValueActionPromotions ?? []),
-        ...(flyout.exploreOnBingPromotions ?? []),
+        ...exploreOnBingPromotions,
         ...(flyout.exploreOnOutlookPromotions ?? []),
         ...(flyout.onboardingChecklistPromotions ?? [])
     ])
+    const combinedMorePromotions = uniquePromotions([
+        ...(flyout.morePromotions ?? []),
+        ...exploreOnBingPromotions
+    ])
     const botDetection = detectFlyoutBotWarning(data)
+    const rawWarnings = Array.isArray((flyout as { userWarnings?: unknown[] }).userWarnings)
+        ? ((flyout as { userWarnings?: Array<{ name?: string }> }).userWarnings ?? []).filter(Boolean)
+        : []
+    const mergedWarnings = [...rawWarnings]
+    if (botDetection.likelyLimited && !mergedWarnings.some(w => w?.name === BOT_SCORE_WARNING)) {
+        mergedWarnings.push({ name: BOT_SCORE_WARNING })
+    }
 
     const dashboard = {
         ...flyout,
@@ -144,13 +168,13 @@ export function mapFlyoutToDashboard(data: RewardsFlyoutData): DashboardData {
                 dailyPoint: counters.DailyPoint ?? counters.dailyPoint ?? []
             }
         },
-        userWarnings: botDetection.likelyLimited ? [{ name: BOT_SCORE_WARNING }] : [],
+        userWarnings: mergedWarnings,
         userProfile: profile,
         promotionalItem: highValuePromotions[0] ?? null,
         promotionalItems: uniquePromotions([...highValuePromotions.slice(1), ...additionalPromotions]),
         dailySetPromotions: flyout.dailySetPromotions ?? {},
-        morePromotions: flyout.morePromotions ?? [],
-        morePromotionsWithoutPromotionalItems: [],
+        morePromotions: combinedMorePromotions,
+        morePromotionsWithoutPromotionalItems: combinedMorePromotions,
         punchCards: [],
         componentImpressionPromotions: flyout.impressionPromotions ?? []
     } as unknown as Dashboard

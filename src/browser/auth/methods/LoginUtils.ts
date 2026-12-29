@@ -63,13 +63,25 @@ export async function getSubtitleMessage(page: Page): Promise<string | null> {
     return text.trim()
 }
 
+export function isCookieConsentAlertText(text: string): boolean {
+    return /cookie/i.test(text) && /(接受|拒绝|管理|同意|accept|reject)/i.test(text)
+}
+
 export async function getErrorMessage(page: Page): Promise<string | null> {
-    const errorAlert = await page
+    const firstAlert = await page
         .waitForSelector('div[role="alert"]', { state: 'visible', timeout: 1000 })
         .catch(() => null)
+    if (!firstAlert) return null
 
-    if (!errorAlert) return null
+    const alerts = page.locator('div[role="alert"]')
+    const count = await alerts.count().catch(() => 0)
+    for (let i = 0; i < count; i++) {
+        const el = alerts.nth(i)
+        if (!(await el.isVisible().catch(() => false))) continue
+        const text = ((await el.innerText().catch(() => '')) || '').trim()
+        if (!text || isCookieConsentAlertText(text)) continue
+        return text
+    }
 
-    const text = await errorAlert.innerText()
-    return text.trim()
+    return null
 }

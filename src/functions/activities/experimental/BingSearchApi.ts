@@ -24,9 +24,16 @@ export class BingSearchApi {
 
     constructor(private readonly bot: MicrosoftRewardsBot) {
         const cookies = bot.isMobile ? bot.cookies.mobile : bot.cookies.desktop
+        const now = Date.now() / 1000
         for (const cookie of cookies) {
-            const domain = cookie.domain.replace(/^\./, '')
-            if (domain === 'bing.com' || domain.endsWith('.bing.com')) {
+            if (cookie.expires !== -1 && cookie.expires <= now) continue
+            const rawDomain = cookie.domain.toLowerCase()
+            const bareDomain = rawDomain.replace(/^\./, '')
+            // 仅接受对 www.bing.com 有效的根域/通配域 Cookie，排除 rewards.bing.com 等异子域 Cookie
+            const matchesWwwBing =
+                bareDomain === 'www.bing.com' ||
+                bareDomain === 'bing.com'
+            if (matchesWwwBing) {
                 this.cookieJar.set(cookie.name, cookie.value)
             }
         }

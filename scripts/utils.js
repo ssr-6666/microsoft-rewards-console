@@ -187,7 +187,11 @@ export function loadEnvFile(projectRoot) {
         if (!key || BLOCKED_ENV_KEYS.has(key.toUpperCase())) continue
         let value = trimmed.slice(eq + 1).trim()
 
-        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+            value = value
+                .slice(1, -1)
+                .replace(/\\(["\\ntr])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch))
+        } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
             value = value.slice(1, -1)
         }
 
@@ -219,6 +223,7 @@ export function loadAccountsFromEnv(projectRoot) {
         const email = envStr(`ACCOUNT_${idx}_EMAIL`)
         if (!email) continue
 
+        const proxyUrl = envStr(`ACCOUNT_${idx}_PROXY_URL`) ?? ''
         accounts.push({
             email,
             password: envStr(`ACCOUNT_${idx}_PASSWORD`) ?? '',
@@ -227,8 +232,8 @@ export function loadAccountsFromEnv(projectRoot) {
             geoLocale: normalizeGeoLocale(envStr(`ACCOUNT_${idx}_GEO_LOCALE`) ?? 'auto'),
             langCode: normalizeLanguageCode(envStr(`ACCOUNT_${idx}_LANG_CODE`) ?? 'en'),
             proxy: {
-                proxyHttp: envBoolWithLegacy(`ACCOUNT_${idx}_PROXY_HTTP`, `ACCOUNT_${idx}_PROXY_AXIOS`, false),
-                url: envStr(`ACCOUNT_${idx}_PROXY_URL`) ?? '',
+                proxyHttp: envBoolWithLegacy(`ACCOUNT_${idx}_PROXY_HTTP`, `ACCOUNT_${idx}_PROXY_AXIOS`, Boolean(proxyUrl)),
+                url: proxyUrl,
                 port: envInt(`ACCOUNT_${idx}_PROXY_PORT`, 0),
                 username: envStr(`ACCOUNT_${idx}_PROXY_USERNAME`) ?? '',
                 password: envStr(`ACCOUNT_${idx}_PROXY_PASSWORD`) ?? ''
@@ -368,9 +373,14 @@ export function ensureSessionSchema(db) {
             storage_state TEXT,
             fingerprint   TEXT,
             updated_at    INTEGER NOT NULL,
+            pruned_at     INTEGER,
             PRIMARY KEY (email, platform)
         )
     `)
+    const columns = db.prepare('PRAGMA table_info(sessions)').all()
+    if (!columns.some(col => col.name === 'pruned_at')) {
+        db.exec('ALTER TABLE sessions ADD COLUMN pruned_at INTEGER')
+    }
     db.exec(`
         CREATE TABLE IF NOT EXISTS account_metadata (
             email           TEXT PRIMARY KEY COLLATE NOCASE,

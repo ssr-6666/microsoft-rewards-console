@@ -10,7 +10,7 @@ const STREAK_PROTECTION_ACTION_NAMES = [
 ]
 
 export class EnsureStreakProtection extends BaseActivity {
-    public async ensureStreakProtection() {
+    public async ensureStreakProtection(allowSessionRepair = true): Promise<void> {
         const resolved = this.resolveActionId()
         if (!resolved) {
             this.bot.logger.warn(
@@ -83,6 +83,13 @@ export class EnsureStreakProtection extends BaseActivity {
 
             await this.bot.utils.wait(this.bot.utils.randomDelay(5000, 10000))
         } catch (error) {
+            if (allowSessionRepair) {
+                const refreshed = await this.bot.refreshCurrentRewardsContext('ensure-streak-protection')
+                if (refreshed) {
+                    await this.ensureStreakProtection(false)
+                    return
+                }
+            }
             this.bot.logger.error(
                 this.bot.isMobile,
                 'ENABLE-STREAK-PROTECTION',

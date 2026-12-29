@@ -133,21 +133,22 @@ export class UserAgentManager {
 
         const model = isMobile ? UserAgentManager.pickMobileModel() : ''
 
+        const desktopArch = process.arch === 'arm64' ? 'arm' : 'x86'
         const uaMetadata = {
             isMobile,
             platform: isMobile ? 'Android' : desktopPlatform,
             fullVersionList: [
-                { brand: 'Not/A)Brand', version: `${UserAgentManager.NOT_A_BRAND_VERSION}.0.0.0` },
                 { brand: 'Microsoft Edge', version: app['edge_version'] },
+                { brand: 'Not=A?Brand', version: `${UserAgentManager.NOT_A_BRAND_VERSION}.0.0.0` },
                 { brand: 'Chromium', version: app['chrome_version'] }
             ],
             brands: [
-                { brand: 'Not/A)Brand', version: UserAgentManager.NOT_A_BRAND_VERSION },
                 { brand: 'Microsoft Edge', version: app['edge_major_version'] },
+                { brand: 'Not=A?Brand', version: UserAgentManager.NOT_A_BRAND_VERSION },
                 { brand: 'Chromium', version: app['chrome_major_version'] }
             ],
             platformVersion,
-            architecture: isMobile ? '' : 'x86',
+            architecture: isMobile ? '' : desktopArch,
             bitness: isMobile ? '' : '64',
             model
         }
@@ -167,7 +168,9 @@ export class UserAgentManager {
                 }
             }
 
-            const response = await this.request<ChromeVersion>(request)
+            const response = this.bot.http
+                ? await this.bot.http.request<ChromeVersion>(request)
+                : await this.request<ChromeVersion>(request)
             const version = response.data?.channels?.Stable?.version
             if (!UserAgentManager.isValidVersion(version)) {
                 throw new Error('Stable Chrome version was missing or invalid')
@@ -196,7 +199,9 @@ export class UserAgentManager {
                 }
             }
 
-            const response = await this.request<EdgeVersion[]>(request)
+            const response = this.bot.http
+                ? await this.bot.http.request<EdgeVersion[]>(request)
+                : await this.request<EdgeVersion[]>(request)
             const stable = Array.isArray(response.data)
                 ? response.data.find(product => product.Product === 'Stable')
                 : undefined
@@ -280,7 +285,6 @@ export class UserAgentManager {
     ): Promise<BrowserFingerprintWithHeaders> {
         try {
             const userAgentData = await this.getUserAgent(isMobile)
-            const componentData = await this.getAppComponents(isMobile)
             const meta = userAgentData.userAgentMetadata
 
             //@ts-expect-error Errors due it not exactly matching
@@ -292,10 +296,10 @@ export class UserAgentManager {
             )
 
             fingerprint.headers['user-agent'] = userAgentData.userAgent
-            fingerprint.headers['sec-ch-ua'] =
-                `"Microsoft Edge";v="${componentData.edge_major_version}", "Not=A?Brand";v="${componentData.not_a_brand_major_version}", "Chromium";v="${componentData.chrome_major_version}"`
-            fingerprint.headers['sec-ch-ua-full-version-list'] =
-                `"Microsoft Edge";v="${componentData.edge_version}", "Not=A?Brand";v="${componentData.not_a_brand_version}", "Chromium";v="${componentData.chrome_version}"`
+            fingerprint.headers['sec-ch-ua'] = meta.brands.map(b => `"${b.brand}";v="${b.version}"`).join(', ')
+            fingerprint.headers['sec-ch-ua-full-version-list'] = meta.fullVersionList
+                .map(b => `"${b.brand}";v="${b.version}"`)
+                .join(', ')
             fingerprint.headers['sec-ch-ua-mobile'] = meta.isMobile ? '?1' : '?0'
             fingerprint.headers['sec-ch-ua-platform'] = `"${meta.platform}"`
             fingerprint.headers['sec-ch-ua-platform-version'] = `"${meta.platformVersion}"`

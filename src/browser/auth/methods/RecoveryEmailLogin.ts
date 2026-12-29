@@ -18,6 +18,7 @@ export class RecoveryLogin {
                 .catch(() => null)
 
             if (visibleInput) {
+                await visibleInput.click().catch(() => {})
                 await page.keyboard.type(email, { delay: 50 })
                 await page.keyboard.press('Enter')
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN-RECOVERY', '成功填写邮箱输入字段')

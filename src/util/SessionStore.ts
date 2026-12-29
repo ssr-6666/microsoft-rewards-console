@@ -171,8 +171,31 @@ export function sanitizeStorageState(
     }
 }
 
+function resolveSessionDir(sessionPath: string): string {
+    const cwd = process.cwd()
+    let root = cwd
+    if (!fs.existsSync(path.join(cwd, 'package.json'))) {
+        let dir = __dirname
+        while (dir !== path.parse(dir).root) {
+            if (fs.existsSync(path.join(dir, 'package.json'))) {
+                root = dir
+                break
+            }
+            dir = path.dirname(dir)
+        }
+    }
+    const candidates = [
+        path.resolve(root, sessionPath),
+        path.resolve(root, 'dist', sessionPath),
+        path.resolve(root, 'src', sessionPath),
+        path.resolve(cwd, sessionPath)
+    ]
+    const existingDir = candidates.find(candidate => fs.existsSync(path.join(candidate, 'sessions.db')))
+    return existingDir ?? candidates[0]!
+}
+
 function getDb(sessionPath: string): DatabaseSync {
-    const dir = path.resolve(process.cwd(), sessionPath)
+    const dir = resolveSessionDir(sessionPath)
     const dbPath = path.join(dir, 'sessions.db')
 
     if (db && activeDbPath === dbPath) return db
@@ -237,7 +260,9 @@ function parseStorageStateSafe(raw: string | null): StorageState | null {
 
 function resolveExistingSessionEmail(database: DatabaseSync, email: string, platform: 'mobile' | 'desktop'): string {
     const existing = database
-        .prepare('SELECT email FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ?')
+        .prepare(
+            'SELECT email FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ? ORDER BY updated_at DESC LIMIT 1'
+        )
         .get(email, platform) as { email?: string } | undefined
     return existing?.email || email
 }
@@ -253,9 +278,9 @@ export function loadSession(
     const platform = platformOf(isMobile)
     const row = database
         .prepare(
-            'SELECT storage_state, fingerprint, updated_at, pruned_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ?'
+            'SELECT email, storage_state, fingerprint, updated_at, pruned_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ? ORDER BY updated_at DESC LIMIT 1'
         )
-        .get(email, platform) as SessionRow | undefined
+        .get(email, platform) as (SessionRow & { email?: string }) | undefined
 
     if (!row) return null
 
@@ -281,9 +306,15 @@ export function loadSession(
         try {
             database
                 .prepare(
-                    'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE LOWER(email) = LOWER(?) AND platform = ?'
+                    'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE email = ? AND platform = ? AND updated_at = ?'
                 )
-                .run(JSON.stringify(sanitized.storageState), sanitized.nextPrunedAt, email, platform)
+                .run(
+                    JSON.stringify(sanitized.storageState),
+                    sanitized.nextPrunedAt,
+                    row.email ?? email,
+                    platform,
+                    row.updated_at
+                )
         } catch {}
     }
 
@@ -306,22 +337,34 @@ export function saveStorageState(
 ): void {
     const database = getDb(sessionPath)
     const platform = platformOf(isMobile)
-    const targetEmail = resolveExistingSessionEmail(database, email, platform)
-    const existing = database
-        .prepare('SELECT pruned_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ?')
-        .get(targetEmail, platform) as { pruned_at?: number | null } | undefined
 
-    const now = pruneOptions?.now ?? Date.now()
-    const sanitized = sanitizeStorageState(storageState, existing?.pruned_at ?? null, { ...pruneOptions, now })
+    database.exec('BEGIN IMMEDIATE')
+    try {
+        const targetEmail = resolveExistingSessionEmail(database, email, platform)
+        const existing = database
+            .prepare(
+                'SELECT pruned_at FROM sessions WHERE LOWER(email) = LOWER(?) AND platform = ? ORDER BY updated_at DESC LIMIT 1'
+            )
+            .get(targetEmail, platform) as { pruned_at?: number | null } | undefined
 
-    database
-        .prepare(
-            `INSERT INTO sessions (email, platform, storage_state, updated_at, pruned_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(email, platform)
-             DO UPDATE SET storage_state = excluded.storage_state, updated_at = excluded.updated_at, pruned_at = excluded.pruned_at`
-        )
-        .run(targetEmail, platform, JSON.stringify(sanitized.storageState), now, sanitized.nextPrunedAt)
+        const now = pruneOptions?.now ?? Date.now()
+        const sanitized = sanitizeStorageState(storageState, existing?.pruned_at ?? null, { ...pruneOptions, now })
+
+        database
+            .prepare(
+                `INSERT INTO sessions (email, platform, storage_state, updated_at, pruned_at)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(email, platform)
+                 DO UPDATE SET storage_state = excluded.storage_state, updated_at = excluded.updated_at, pruned_at = excluded.pruned_at`
+            )
+            .run(targetEmail, platform, JSON.stringify(sanitized.storageState), now, sanitized.nextPrunedAt)
+        database.exec('COMMIT')
+    } catch (error) {
+        try {
+            database.exec('ROLLBACK')
+        } catch {}
+        throw error
+    }
 }
 
 export function pruneAllStoredSessions(
@@ -335,34 +378,58 @@ export function pruneAllStoredSessions(
     nonEssentialOriginsRemoved: number
 } {
     const database = getDb(sessionPath)
-    const rows = database
-        .prepare('SELECT email, platform, storage_state, pruned_at FROM sessions')
-        .all() as Array<{ email: string; platform: string; storage_state: string | null; pruned_at: number | null }>
-
+    let sessionsScanned: number
     let sessionsUpdated = 0
     let expiredCookiesRemoved = 0
     let nonEssentialCookiesRemoved = 0
     let nonEssentialOriginsRemoved = 0
-    const updateStmt = database.prepare(
-        'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE email = ? AND platform = ?'
-    )
 
-    for (const row of rows) {
-        const storedState = parseStorageStateSafe(row.storage_state)
-        if (!storedState) continue
+    database.exec('BEGIN IMMEDIATE')
+    try {
+        const rows = database
+            .prepare('SELECT email, platform, storage_state, pruned_at, updated_at FROM sessions')
+            .all() as Array<{
+            email: string
+            platform: string
+            storage_state: string | null
+            pruned_at: number | null
+            updated_at: number
+        }>
+        sessionsScanned = rows.length
 
-        const sanitized = sanitizeStorageState(storedState, row.pruned_at ?? null, options)
-        if (sanitized.changed || sanitized.prunedAtChanged) {
-            updateStmt.run(JSON.stringify(sanitized.storageState), sanitized.nextPrunedAt, row.email, row.platform)
-            if (sanitized.changed) sessionsUpdated++
-            expiredCookiesRemoved += sanitized.expiredCookiesRemoved
-            nonEssentialCookiesRemoved += sanitized.nonEssentialCookiesRemoved
-            nonEssentialOriginsRemoved += sanitized.nonEssentialOriginsRemoved
+        const updateStmt = database.prepare(
+            'UPDATE sessions SET storage_state = ?, pruned_at = ? WHERE email = ? AND platform = ? AND updated_at = ?'
+        )
+
+        for (const row of rows) {
+            const storedState = parseStorageStateSafe(row.storage_state)
+            if (!storedState) continue
+
+            const sanitized = sanitizeStorageState(storedState, row.pruned_at ?? null, options)
+            if (sanitized.changed || sanitized.prunedAtChanged) {
+                updateStmt.run(
+                    JSON.stringify(sanitized.storageState),
+                    sanitized.nextPrunedAt,
+                    row.email,
+                    row.platform,
+                    row.updated_at
+                )
+                if (sanitized.changed) sessionsUpdated++
+                expiredCookiesRemoved += sanitized.expiredCookiesRemoved
+                nonEssentialCookiesRemoved += sanitized.nonEssentialCookiesRemoved
+                nonEssentialOriginsRemoved += sanitized.nonEssentialOriginsRemoved
+            }
         }
+        database.exec('COMMIT')
+    } catch (error) {
+        try {
+            database.exec('ROLLBACK')
+        } catch {}
+        throw error
     }
 
     return {
-        sessionsScanned: rows.length,
+        sessionsScanned,
         sessionsUpdated,
         expiredCookiesRemoved,
         nonEssentialCookiesRemoved,

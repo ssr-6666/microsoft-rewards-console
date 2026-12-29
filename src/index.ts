@@ -53,6 +53,7 @@ interface AccountStats {
     collectedPoints: number
     duration: number
     success: boolean
+    searchIncomplete?: boolean
     error?: string
 }
 
@@ -60,6 +61,7 @@ interface AccountRunResult {
     initialPoints: number
     collectedPoints: number
     skippedForBotWarning?: boolean
+    hasIncompleteSearch?: boolean
 }
 
 const executionContext = new AsyncLocalStorage<ExecutionContext>()
@@ -115,11 +117,16 @@ export class MicrosoftRewardsBot {
         desktop: null
     }
     public searchTopicsCache: { key: string; topics: Promise<string[]> } | null = null
+    public searchIncompleteForCurrentAccount = false
 
     public accessToken = ''
     public cookies: { mobile: Cookie[]; desktop: Cookie[] }
     private fingerprintMobile?: BrowserFingerprintWithHeaders
     private fingerprintDesktop?: BrowserFingerprintWithHeaders
+    private contextRefreshInFlight: { mobile: Promise<boolean> | null; desktop: Promise<boolean> | null } = {
+        mobile: null,
+        desktop: null
+    }
 
     get fingerprint(): BrowserFingerprintWithHeaders {
         const ctx = this.isMobile ? this.fingerprintMobile : this.fingerprintDesktop
@@ -174,6 +181,10 @@ export class MicrosoftRewardsBot {
         return getCurrentContext().account ?? null
     }
 
+    public getPreparedDesktopFingerprint(): BrowserFingerprintWithHeaders | undefined {
+        return this.fingerprintDesktop
+    }
+
     public async getDesktopFingerprint(): Promise<BrowserFingerprintWithHeaders | undefined> {
         if (this.fingerprintDesktop) return this.fingerprintDesktop
 
@@ -192,14 +203,16 @@ export class MicrosoftRewardsBot {
             this.fingerprintDesktop = await this.browserFactory.generateFingerprint(false)
             return this.fingerprintDesktop
         } catch {
-            return this.fingerprint
+            // 严禁回退至移动端指纹，避免桌面活动请求携带移动端 UA/Client Hints
+            return undefined
         }
     }
 
     public async refreshBingSession(page: Page): Promise<boolean> {
         const account = this.currentAccount
         if (!account?.email || !page || page.isClosed()) return false
-        await this.login.verifyBingSession(page, account)
+        const verified = await this.login.verifyBingSession(page, account)
+        if (!verified) return false
         await this.browser.func.synchronizeActiveBrowserCookies('SEARCH-BING-REAUTH')
         return true
     }
@@ -212,9 +225,7 @@ export class MicrosoftRewardsBot {
     async refreshCurrentRewardsContext(reason: string): Promise<boolean> {
         const context = getCurrentContext()
         const account = context.account
-        let page = context.isMobile ? this.mainMobilePage : this.mainDesktopPage
-        let recoverySession: BrowserSession | null = null
-        let refreshSucceeded = false
+        const platformKey: 'mobile' | 'desktop' = context.isMobile ? 'mobile' : 'desktop'
 
         if (!account?.email) {
             this.logger.debug(
@@ -225,58 +236,94 @@ export class MicrosoftRewardsBot {
             return false
         }
 
-        try {
-            this.logger.warn(
+        const existingRefresh = this.contextRefreshInFlight[platformKey]
+        if (existingRefresh) {
+            this.logger.debug(
                 this.isMobile,
                 'CONTEXT-REFRESH',
-                `请求失败后正在刷新奖励浏览器上下文 | 原因=${reason}`
+                `已有同平台刷新任务在途，复用当前刷新结果 | 原因=${reason}`
             )
+            return await existingRefresh
+        }
 
-            if (!page || page.isClosed()) {
-                recoverySession = await this.browserFactory.createBrowser(account)
-                page = await recoverySession.context.newPage()
-                if (context.isMobile) {
-                    this.mainMobilePage = page
-                    this.fingerprintMobile = recoverySession.fingerprint
+        const task = (async (): Promise<boolean> => {
+            const existingPage = context.isMobile ? this.mainMobilePage : this.mainDesktopPage
+            let recoverySession: BrowserSession | null = null
+            let refreshSucceeded = false
+
+            const prevNextActions = { ...this.nextActions }
+            const prevNextRouterStateTree = this.nextRouterStateTree
+            const prevReactSnapshot = this.reactSnapshot
+            const prevPlatformSnapshot = this.reactSnapshots[platformKey]
+            const prevDeploymentId = this.browser.func.getRewardsDeploymentId()
+
+            try {
+                this.logger.warn(
+                    this.isMobile,
+                    'CONTEXT-REFRESH',
+                    `请求失败后正在刷新奖励浏览器上下文 | 原因=${reason}`
+                )
+
+                let activeRefreshPage: Page
+                if (!existingPage || existingPage.isClosed()) {
+                    recoverySession = await this.browserFactory.createBrowser(account)
+                    const recoveryPage = await recoverySession.context.newPage()
+                    if (context.isMobile) {
+                        this.fingerprintMobile = recoverySession.fingerprint
+                    } else {
+                        this.fingerprintDesktop = recoverySession.fingerprint
+                    }
+
+                    await this.login.login(recoveryPage, account)
+                    activeRefreshPage = recoveryPage
+                    await this.browser.func.checkpointPageSession(recoveryPage, 'CONTEXT-REFRESH')
                 } else {
-                    this.mainDesktopPage = page
-                    this.fingerprintDesktop = recoverySession.fingerprint
+                    activeRefreshPage = existingPage
+                    await this.browser.func.synchronizeActiveBrowserCookies('CONTEXT-REFRESH-COOKIE-SEED', true)
+                    try {
+                        await this.browser.func.bootstrap(existingPage)
+                    } catch {
+                        await this.login.login(existingPage, account)
+                    }
+                    await this.browser.func.checkpointActiveSession('CONTEXT-REFRESH')
                 }
 
-                await this.login.login(page, account)
-            } else {
-                this.nextActions = {}
-                this.nextRouterStateTree = ''
-                this.reactSnapshot = null
-                await this.browser.func.synchronizeActiveBrowserCookies('CONTEXT-REFRESH-COOKIE-SEED', true)
-                try {
-                    await this.browser.func.bootstrap(page)
-                } catch {
-                    await this.login.login(page, account)
+                const refreshedCookies = await activeRefreshPage.context().cookies()
+                this.logger.info(
+                    this.isMobile,
+                    'CONTEXT-REFRESH',
+                    `奖励上下文刷新成功 | Cookie数=${refreshedCookies.length}`,
+                    'green'
+                )
+                refreshSucceeded = true
+                return true
+            } catch (error) {
+                // 刷新失败时回滚全局引导状态，避免单次刷新失败瘫痪后续活动或与后台任务冲突
+                this.nextActions = prevNextActions
+                this.nextRouterStateTree = prevNextRouterStateTree
+                this.reactSnapshot = prevReactSnapshot
+                this.reactSnapshots[platformKey] = prevPlatformSnapshot
+                this.browser.func.setRewardsDeploymentId(prevDeploymentId)
+
+                this.logger.error(
+                    this.isMobile,
+                    'CONTEXT-REFRESH',
+                    `奖励上下文刷新失败（已回滚旧引导上下文） | 原因=${reason} | 信息=${error instanceof Error ? error.message : String(error)}`
+                )
+                return false
+            } finally {
+                if (recoverySession) {
+                    await this.browser.func.closeBrowser(recoverySession.context, account.email, refreshSucceeded)
                 }
             }
+        })()
 
-            await this.browser.func.checkpointActiveSession('CONTEXT-REFRESH')
-
-            const refreshedCookies = await page.context().cookies()
-            this.logger.info(
-                this.isMobile,
-                'CONTEXT-REFRESH',
-                `奖励上下文刷新成功 | Cookie数=${refreshedCookies.length}`,
-                'green'
-            )
-            refreshSucceeded = true
-            return true
-        } catch (error) {
-            this.logger.error(
-                this.isMobile,
-                'CONTEXT-REFRESH',
-                `奖励上下文刷新失败 | 原因=${reason} | 信息=${error instanceof Error ? error.message : String(error)}`
-            )
-            return false
+        this.contextRefreshInFlight[platformKey] = task
+        try {
+            return await task
         } finally {
-            if (recoverySession) {
-                await this.browser.func.closeBrowser(recoverySession.context, account.email, refreshSucceeded)
+            if (this.contextRefreshInFlight[platformKey] === task) {
+                this.contextRefreshInFlight[platformKey] = null
             }
         }
     }
@@ -332,6 +379,7 @@ export class MicrosoftRewardsBot {
                     'RUN-SKIP',
                     '今天已成功完成过一次运行，按 humanize.skipWhenCompletedToday 跳过本次运行'
                 )
+                await flushAllWebhooks()
                 process.exit(0)
             }
 
@@ -361,39 +409,14 @@ export class MicrosoftRewardsBot {
         const accountChunks = rawChunks.filter(c => c && c.length > 0)
         this.activeWorkers = accountChunks.length
 
+        if (accountChunks.length === 0) {
+            this.logger.warn('main', 'CLUSTER-PRIMARY', '没有待处理的账户分片，直接退出')
+            await flushAllWebhooks()
+            process.exit(0)
+        }
+
         const allAccountStats: AccountStats[] = []
         let hadWorkerFailure = false
-
-        for (const [chunkIndex, chunk] of accountChunks.entries()) {
-            if (chunkIndex > 0) {
-                await this.waitBeforeNextAccount(chunk[0]?.email)
-            }
-
-            const worker = cluster.fork()
-            worker.send?.({ chunk, runStartTime })
-
-            worker.on('message', (msg: { __ipcLog?: IpcLog; __stats?: AccountStats[] }) => {
-                if (msg.__stats) {
-                    allAccountStats.push(...msg.__stats)
-                }
-
-                const log = msg.__ipcLog
-                if (log && typeof log.content === 'string') {
-                    const { webhook } = this.config
-                    const { content, level } = log
-
-                    if (webhook.discord?.enabled && webhook.discord.url) {
-                        sendDiscord(webhook.discord.url, content, level)
-                    }
-                    if (webhook.ntfy?.enabled && webhook.ntfy.url) {
-                        sendNtfy(webhook.ntfy, content, level)
-                    }
-                    if (webhook.telegram?.enabled && webhook.telegram.botToken && webhook.telegram.chatId) {
-                        sendTelegram(webhook.telegram, content, level)
-                    }
-                }
-            })
-        }
 
         const onWorkerExit = async (worker: Worker, code?: number, signal?: string): Promise<void> => {
             const { pid } = worker.process
@@ -422,6 +445,9 @@ export class MicrosoftRewardsBot {
                 const totalFinalPoints = allAccountStats.reduce((sum, s) => sum + s.finalPoints, 0)
                 const totalDurationMinutes = ((Date.now() - runStartTime) / 1000 / 60).toFixed(1)
 
+                const hadFailure = hadWorkerFailure || allAccountStats.some(s => !s.success)
+                const hadIncompleteSearch = allAccountStats.some(s => s.searchIncomplete)
+
                 this.logger.info(
                     'main',
                     'RUN-END',
@@ -429,16 +455,17 @@ export class MicrosoftRewardsBot {
                     'green'
                 )
 
-                await this.sendPushPlusSummary(allAccountStats, runStartTime, hadWorkerFailure)
-                await this.sendServerChanSummary(allAccountStats, runStartTime, hadWorkerFailure)
-                await this.sendClawBotSummary(allAccountStats, runStartTime, hadWorkerFailure)
+                await this.sendPushPlusSummary(allAccountStats, runStartTime, hadFailure)
+                await this.sendServerChanSummary(allAccountStats, runStartTime, hadFailure)
+                await this.sendClawBotSummary(allAccountStats, runStartTime, hadFailure)
                 await flushAllWebhooks()
 
-                if (!hadWorkerFailure) markRunSucceeded()
-                process.exit(hadWorkerFailure ? 1 : 0)
+                if (!hadFailure && !hadIncompleteSearch) markRunSucceeded()
+                process.exit(hadFailure ? 1 : 0)
             }
         }
 
+        // 在 fork 首个 worker 之前注册 exit/disconnect 监听，避免在 waitBeforeNextAccount 期间丢失早退 worker 的事件
         cluster.on('exit', (worker, code, signal) => {
             void onWorkerExit(worker, code ?? undefined, signal ?? undefined)
         })
@@ -447,6 +474,36 @@ export class MicrosoftRewardsBot {
             const pid = worker.process?.pid
             this.logger.warn('main', 'CLUSTER-WORKER-DISCONNECT', `worker ${pid ?? '?'} 已断开连接`)
         })
+
+        for (const [chunkIndex, chunk] of accountChunks.entries()) {
+            if (chunkIndex > 0) {
+                await this.waitBeforeNextAccount(chunk[0]?.email)
+            }
+
+            const worker = cluster.fork()
+            worker.on('message', (msg: { __ipcLog?: IpcLog; __stats?: AccountStats[] }) => {
+                if (msg.__stats) {
+                    allAccountStats.push(...msg.__stats)
+                }
+
+                const log = msg.__ipcLog
+                if (log && typeof log.content === 'string') {
+                    const { webhook } = this.config
+                    const { content, level } = log
+
+                    if (webhook.discord?.enabled && webhook.discord.url) {
+                        sendDiscord(webhook.discord.url, content, level)
+                    }
+                    if (webhook.ntfy?.enabled && webhook.ntfy.url) {
+                        sendNtfy(webhook.ntfy, content, level)
+                    }
+                    if (webhook.telegram?.enabled && webhook.telegram.botToken && webhook.telegram.chatId) {
+                        sendTelegram(webhook.telegram, content, level)
+                    }
+                }
+            })
+            worker.send?.({ chunk, runStartTime })
+        }
     }
 
     private runWorker(runStartTimeFromMaster?: number): void {
@@ -463,11 +520,26 @@ export class MicrosoftRewardsBot {
                 const stats = await this.runTasks(chunk, runStartTime ?? runStartTimeFromMaster ?? Date.now())
 
                 if (process.send) {
-                    process.send({ __stats: stats })
+                    await new Promise<void>(resolve => {
+                        let settled = false
+                        const done = () => {
+                            if (settled) return
+                            settled = true
+                            clearTimeout(timer)
+                            resolve()
+                        }
+                        const timer = setTimeout(done, 3000)
+                        try {
+                            process.send!({ __stats: stats }, () => done())
+                        } catch {
+                            done()
+                        }
+                    })
                 }
 
                 await flushAllWebhooks()
-                process.exit(0)
+                const hadFailure = stats.some(s => !s.success)
+                process.exit(hadFailure ? 1 : 0)
             } catch (error) {
                 this.logger.error(
                     'main',
@@ -587,9 +659,23 @@ export class MicrosoftRewardsBot {
                     }`
                 )
 
-                this.http = new HttpClient(account.proxy, {
-                    'Accept-Language': this.accountLocale.acceptLanguage
-                })
+                if (account.proxy.url && !account.proxy.proxyHttp) {
+                    this.logger.warn(
+                        'main',
+                        'PROXY-SECURITY',
+                        `${accountEmail} 已配置浏览器代理但显式关闭了 PROXY_HTTP：非浏览器直发 HTTP 接口将走本机直连出口，建议开启 PROXY_HTTP=true 保持同号 IP 一致`
+                    )
+                }
+
+                this.http = new HttpClient(
+                    account.proxy,
+                    {
+                        'Accept-Language': this.accountLocale.acceptLanguage
+                    },
+                    {
+                        ignoreTlsErrors: Boolean(account.proxy.url && this.config.proxy.ignoreCertificateErrors)
+                    }
+                )
 
                 let flowError: string | undefined
                 const result: AccountRunResult | undefined = await this.Main(account).catch(error => {
@@ -628,7 +714,8 @@ export class MicrosoftRewardsBot {
                             finalPoints: accountFinalPoints,
                             collectedPoints: collectedPoints,
                             duration: parseFloat(durationSeconds),
-                            success: true
+                            success: true,
+                            searchIncomplete: Boolean(result.hasIncompleteSearch)
                         })
 
                         this.logger.info(
@@ -704,13 +791,14 @@ export class MicrosoftRewardsBot {
             )
 
             const hadFailure = accountStats.some(s => !s.success)
+            const hadIncompleteSearch = accountStats.some(s => s.searchIncomplete)
             await this.sendPushPlusSummary(accountStats, runStartTime, hadFailure)
             await this.sendServerChanSummary(accountStats, runStartTime, hadFailure)
             await this.sendClawBotSummary(accountStats, runStartTime, hadFailure)
             await flushAllWebhooks()
 
-            if (!hadFailure) markRunSucceeded()
-            process.exit(0)
+            if (!hadFailure && !hadIncompleteSearch) markRunSucceeded()
+            process.exit(hadFailure ? 1 : 0)
         }
 
         return accountStats
@@ -744,16 +832,41 @@ export class MicrosoftRewardsBot {
 
     async createDesktopSession(account: Account): Promise<BrowserSession> {
         const session = await this.browserFactory.createBrowser(account)
-        this.mainDesktopPage = await session.context.newPage()
-        this.fingerprintDesktop = session.fingerprint
+        try {
+            this.mainDesktopPage = await session.context.newPage()
+            this.fingerprintDesktop = session.fingerprint
 
-        this.logger.info(this.isMobile, 'BROWSER', `桌面浏览器已启动 | ${account.email}`)
+            this.logger.info(this.isMobile, 'BROWSER', `桌面浏览器已启动 | ${account.email}`)
 
-        await this.login.login(this.mainDesktopPage, account)
-        await this.browser.func.checkpointActiveSession('LOGIN-CHECKPOINT')
-        this.cookies.desktop = await session.context.cookies()
+            await this.login.login(this.mainDesktopPage, account)
+            await this.browser.func.checkpointActiveSession('LOGIN-CHECKPOINT')
+            this.cookies.desktop = await session.context.cookies()
 
-        return session
+            return session
+        } catch (error) {
+            await this.browser.func.closeBrowser(session.context, account.email, false).catch(() => {})
+            throw error
+        }
+    }
+
+    private async withMobileReactContextPreserved<T>(action: () => Promise<T>): Promise<T> {
+        const savedNextActions = { ...this.nextActions }
+        const savedNextRouterStateTree = this.nextRouterStateTree
+        const savedReactSnapshot = this.reactSnapshot
+        const savedDeploymentId = this.browser.func.getRewardsDeploymentId()
+        const hadMobileState =
+            Boolean(savedReactSnapshot) || Object.keys(savedNextActions).length > 0 || Boolean(savedDeploymentId)
+
+        try {
+            return await action()
+        } finally {
+            if (hadMobileState) {
+                this.nextActions = savedNextActions
+                this.nextRouterStateTree = savedNextRouterStateTree
+                this.reactSnapshot = savedReactSnapshot
+                this.browser.func.setRewardsDeploymentId(savedDeploymentId)
+            }
+        }
     }
 
     async Main(account: Account): Promise<AccountRunResult> {
@@ -769,6 +882,8 @@ export class MicrosoftRewardsBot {
         this.reactSnapshot = null
         this.reactSnapshots = { mobile: null, desktop: null }
         this.searchTopicsCache = null
+        this.searchIncompleteForCurrentAccount = false
+        this.contextRefreshInFlight = { mobile: null, desktop: null }
         this.browser.func.resetAccountState()
 
         const apiSearch = this.config.experimental.apiSearch
@@ -782,29 +897,36 @@ export class MicrosoftRewardsBot {
 
         let mobileSession: BrowserSession | null = null
         let desktopSession: BrowserSession | null = null
+        let mobileLoggedIn = false
+        let desktopLoggedIn = false
         const edgeBrowsingController = new AbortController()
         let edgeBrowsingTask: Promise<void> | null = null
         let edgeBrowsingFinished = false
 
-        const closeMobileSession = async (): Promise<void> => {
+        const closeMobileSession = async (persistSession = mobileLoggedIn): Promise<void> => {
             const session = mobileSession
             if (!session) return
             mobileSession = null
 
             await executionContext.run({ isMobile: true, account }, async () => {
-                await this.browser.func.checkpointActiveSession('PRE-BROWSER-CLOSE')
-                await this.browser.func.closeBrowser(session.context, accountEmail)
+                if (persistSession) {
+                    await this.browser.func.checkpointActiveSession('PRE-BROWSER-CLOSE')
+                }
+                await this.browser.func.closeBrowser(session.context, accountEmail, persistSession)
             })
         }
 
-        const closeDesktopSession = async (): Promise<void> => {
+        const closeDesktopSession = async (persistSession = desktopLoggedIn): Promise<void> => {
             const session = desktopSession
             if (!session) return
             desktopSession = null
+            desktopLoggedIn = false
 
             await executionContext.run({ isMobile: false, account }, async () => {
-                await this.browser.func.checkpointActiveSession('PRE-BROWSER-CLOSE')
-                await this.browser.func.closeBrowser(session.context, accountEmail)
+                if (persistSession) {
+                    await this.browser.func.checkpointActiveSession('PRE-BROWSER-CLOSE')
+                }
+                await this.browser.func.closeBrowser(session.context, accountEmail, persistSession)
             })
         }
 
@@ -817,6 +939,7 @@ export class MicrosoftRewardsBot {
                 this.logger.info('main', 'BROWSER', `移动浏览器已启动 | ${accountEmail}`)
 
                 await this.login.login(this.mainMobilePage, account)
+                mobileLoggedIn = true
 
                 if (needsAppAccessToken) {
                     try {
@@ -845,10 +968,13 @@ export class MicrosoftRewardsBot {
 
                 if (prewarmDesktop) {
                     try {
-                        await executionContext.run({ isMobile: false, account }, async () => {
-                            desktopSession = await this.createDesktopSession(account)
+                        await this.withMobileReactContextPreserved(async () => {
+                            await executionContext.run({ isMobile: false, account }, async () => {
+                                desktopSession = await this.createDesktopSession(account)
+                                desktopLoggedIn = true
+                            })
+                            await closeDesktopSession(true)
                         })
-                        await closeDesktopSession()
                         this.logger.info(
                             'main',
                             'FLOW',
@@ -866,7 +992,7 @@ export class MicrosoftRewardsBot {
                 }
 
                 if (fullApi) {
-                    await closeMobileSession()
+                    await closeMobileSession(true)
                     this.logger.info(
                         'main',
                         'FLOW',
@@ -931,16 +1057,16 @@ export class MicrosoftRewardsBot {
 
                 let appData: AppDashboardData | null = null
 
-                if (this.accessToken && needsAppActivities) {
+                if (this.accessToken && needsAppActivities && this.config.workers.doAppPromotions) {
                     try {
                         appData = await this.browser.func.getAppDashboardData()
                     } catch (error) {
                         this.logger.warn(
                             'main',
                             'LOGIN-APP',
-                            `App 仪表板不可用 - 本次运行将跳过 App 活动 | 信息=${error instanceof Error ? error.message : String(error)}`
+                            `App 仪表板暂不可用 - 本次将跳过应用推广（不影响签到/读文与 Edge 浏览） | 信息=${error instanceof Error ? error.message : String(error)}`
                         )
-                        this.accessToken = ''
+                        appData = null
                     }
                 }
 
@@ -958,14 +1084,12 @@ export class MicrosoftRewardsBot {
                         this.logger.warn(
                             'main',
                             'LOGIN-APP',
-                            `App 可赚积分查询失败 - 本次运行将跳过 App 活动 | 信息=${error instanceof Error ? error.message : String(error)}`
+                            `App 可赚积分预估查询失败（不影响后续 App 活动执行） | 信息=${error instanceof Error ? error.message : String(error)}`
                         )
-                        this.accessToken = ''
-                        appData = null
                     }
                 }
 
-                const appAvailable = Boolean(this.accessToken && appData)
+                const appAvailable = Boolean(this.accessToken)
 
                 this.logger.info(
                     'main',
@@ -1024,12 +1148,15 @@ export class MicrosoftRewardsBot {
                     }
 
                     if (desktopBrowserNeeded) {
-                        await executionContext.run({ isMobile: false, account }, async () => {
-                            desktopSession = await this.createDesktopSession(account)
-                            if (this.config.workers.doPunchCards) await this.activities.doPunchCardsDesktop()
-                            if (doVisualSearch) await this.activities.doVisualSearch(data)
+                        await this.withMobileReactContextPreserved(async () => {
+                            await executionContext.run({ isMobile: false, account }, async () => {
+                                desktopSession = await this.createDesktopSession(account)
+                                desktopLoggedIn = true
+                                if (this.config.workers.doPunchCards) await this.activities.doPunchCardsDesktop()
+                                if (doVisualSearch) await this.activities.doVisualSearch(data)
+                            })
+                            await closeDesktopSession(true)
                         })
-                        await closeDesktopSession()
                     }
 
                     if (this.config.workers.doDailySet) {
@@ -1082,7 +1209,15 @@ export class MicrosoftRewardsBot {
 
                     const runDeferredAppTask = async (task: { name: string; run: () => Promise<void> }) => {
                         await executionContext.run({ isMobile: true, account }, async () => {
-                            await task.run()
+                            try {
+                                await task.run()
+                            } catch (error) {
+                                this.logger.warn(
+                                    true,
+                                    'FLOW',
+                                    `延迟 App 任务「${task.name}」执行失败: ${error instanceof Error ? error.message : String(error)}`
+                                )
+                            }
                         })
                     }
 
@@ -1136,7 +1271,6 @@ export class MicrosoftRewardsBot {
                     }
 
                     if (deferredAppTasks.length > 0) {
-                        this.cooldownWorkHandler = budgetMs => drainDeferredAppTasks(budgetMs)
                         this.logger.info(
                             'main',
                             'FLOW',
@@ -1161,77 +1295,118 @@ export class MicrosoftRewardsBot {
                         await this.gapBetweenWorkers()
                     }
 
-                    const plan = await this.searchManager.getSearchPoints()
-                    const doMobileSearch = plan.doMobile
-                    const doDesktopSearch = plan.doDesktop
+                    try {
+                        const plan = await this.searchManager.getSearchPoints()
+                        const doMobileSearch = plan.doMobile
+                        const doDesktopSearch = plan.doDesktop
 
-                    const desktopBrowserNeeded =
-                        this.config.workers.doPunchCards || doVisualSearch || (doDesktopSearch && !apiSearch)
+                        const desktopBrowserNeeded =
+                            this.config.workers.doPunchCards || doVisualSearch || (doDesktopSearch && !apiSearch)
 
-                    if (apiSearch && doDesktopSearch && !desktopBrowserNeeded) {
-                        this.cookies.desktop = [...this.cookies.mobile]
-                        this.fingerprintDesktop = await this.browserFactory.generateFingerprint(false)
-                    }
-
-                    if (parallel && !apiSearch && doMobileSearch && doDesktopSearch) {
-                        await executionContext.run({ isMobile: false, account }, async () => {
-                            desktopSession = await this.createDesktopSession(account)
-                            if (this.config.workers.doPunchCards) await this.activities.doPunchCardsDesktop()
-                            if (doVisualSearch) await this.activities.doVisualSearch(data)
-                        })
-
-                        const mobileWork = async (): Promise<[number, number]> => {
-                            try {
-                                const searchPoints = await this.searchManager.searchMobile(account)
-                                const extraPoints = doBonus ? await this.searchManager.bonusMobile(account) : 0
-                                return [searchPoints, extraPoints]
-                            } finally {
-                                await closeMobileSession()
-                            }
-                        }
-                        const desktopWork = async (): Promise<number> => {
-                            try {
-                                return await this.searchManager.searchDesktop(account)
-                            } finally {
-                                await closeDesktopSession()
-                            }
+                        if (apiSearch && doDesktopSearch && !desktopBrowserNeeded) {
+                            this.cookies.desktop = [...this.cookies.mobile]
+                            this.fingerprintDesktop = await this.browserFactory.generateFingerprint(false)
                         }
 
-                        ;[[mobilePoints, bonusPoints], desktopPoints] = await Promise.all([mobileWork(), desktopWork()])
-                    } else {
-                        if (apiSearch) await closeMobileSession()
-
-                        if (doMobileSearch) mobilePoints = await this.searchManager.searchMobile(account)
-                        if (doBonus) bonusPoints = await this.searchManager.bonusMobile(account)
-
-                        if (!apiSearch) await closeMobileSession()
-
-                        if (desktopBrowserNeeded) {
+                        if (parallel && !apiSearch && doMobileSearch && doDesktopSearch) {
                             await executionContext.run({ isMobile: false, account }, async () => {
                                 desktopSession = await this.createDesktopSession(account)
-
+                                desktopLoggedIn = true
                                 if (this.config.workers.doPunchCards) await this.activities.doPunchCardsDesktop()
                                 if (doVisualSearch) await this.activities.doVisualSearch(data)
-                                if (doDesktopSearch && !apiSearch) {
-                                    desktopPoints = await this.searchManager.searchDesktop(account)
-                                }
                             })
-                            await closeDesktopSession()
-                        }
 
-                        if (doDesktopSearch && apiSearch) {
-                            desktopPoints = await this.searchManager.searchDesktop(account)
-                        }
-                    }
+                            const parallelAbort = new AbortController()
+                            const mobileWork = async (): Promise<[number, number]> => {
+                                try {
+                                    const searchPoints = await this.searchManager.searchMobile(
+                                        account,
+                                        parallelAbort.signal
+                                    )
+                                    const extraPoints =
+                                        doBonus && !parallelAbort.signal.aborted
+                                            ? await this.searchManager.bonusMobile(account, parallelAbort.signal)
+                                            : 0
+                                    return [searchPoints, extraPoints]
+                                } catch (error) {
+                                    parallelAbort.abort()
+                                    throw error
+                                } finally {
+                                    await closeMobileSession()
+                                }
+                            }
+                            const desktopWork = async (): Promise<number> => {
+                                try {
+                                    return await this.searchManager.searchDesktop(account, parallelAbort.signal)
+                                } catch (error) {
+                                    parallelAbort.abort()
+                                    throw error
+                                } finally {
+                                    await closeDesktopSession()
+                                }
+                            }
 
-                    this.cooldownWorkHandler = null
-                    if (deferredAppTasks.length > 0) {
-                        this.logger.info(
-                            'main',
-                            'FLOW',
-                            `桌面搜索已结束，开始补齐剩余 ${deferredAppTasks.length} 项待办 App 任务（${deferredAppTasks.map(t => t.name).join('、')}）`
-                        )
-                        await drainDeferredAppTasks()
+                            const [mobileOutcome, desktopOutcome] = await Promise.allSettled([
+                                mobileWork(),
+                                desktopWork()
+                            ])
+                            if (mobileOutcome.status === 'fulfilled') {
+                                ;[mobilePoints, bonusPoints] = mobileOutcome.value
+                            }
+                            if (desktopOutcome.status === 'fulfilled') {
+                                desktopPoints = desktopOutcome.value
+                            }
+                            if (mobileOutcome.status === 'rejected') throw mobileOutcome.reason
+                            if (desktopOutcome.status === 'rejected') throw desktopOutcome.reason
+                        } else {
+                            if (apiSearch) await closeMobileSession()
+
+                            if (doMobileSearch) mobilePoints = await this.searchManager.searchMobile(account)
+                            if (doBonus) bonusPoints = await this.searchManager.bonusMobile(account)
+
+                            if (!apiSearch) await closeMobileSession()
+
+                            if (desktopBrowserNeeded) {
+                                await executionContext.run({ isMobile: false, account }, async () => {
+                                    desktopSession = await this.createDesktopSession(account)
+                                    desktopLoggedIn = true
+
+                                    if (this.config.workers.doPunchCards) await this.activities.doPunchCardsDesktop()
+                                    if (doVisualSearch) await this.activities.doVisualSearch(data)
+                                    if (doDesktopSearch && !apiSearch) {
+                                        if (deferredAppTasks.length > 0) {
+                                            this.cooldownWorkHandler = budgetMs => drainDeferredAppTasks(budgetMs)
+                                        }
+                                        try {
+                                            desktopPoints = await this.searchManager.searchDesktop(account)
+                                        } finally {
+                                            this.cooldownWorkHandler = null
+                                        }
+                                    }
+                                })
+                                await closeDesktopSession()
+                            }
+
+                            if (doDesktopSearch && apiSearch) {
+                                desktopPoints = await this.searchManager.searchDesktop(account)
+                            }
+                        }
+                    } finally {
+                        this.cooldownWorkHandler = null
+                        if (deferredAppTasks.length > 0 && this.accessToken) {
+                            this.logger.info(
+                                'main',
+                                'FLOW',
+                                `搜索阶段已结束，开始补齐剩余 ${deferredAppTasks.length} 项待办 App 任务（${deferredAppTasks.map(t => t.name).join('、')}）`
+                            )
+                            await drainDeferredAppTasks().catch(err => {
+                                this.logger.warn(
+                                    'main',
+                                    'FLOW',
+                                    `补齐延迟 App 任务时发生异常: ${err instanceof Error ? err.message : String(err)}`
+                                )
+                            })
+                        }
                     }
                 }
 
@@ -1242,11 +1417,6 @@ export class MicrosoftRewardsBot {
                         mobilePoints + desktopPoints + bonusPoints
                     }`
                 )
-
-                if (this.config.workers.doClaimBonusPoints) {
-                    await this.gapBetweenWorkers()
-                    await this.activities.doClaimBonusPoints()
-                }
 
                 if (edgeBrowsingTask) {
                     if (!edgeBrowsingFinished) {
@@ -1260,7 +1430,22 @@ export class MicrosoftRewardsBot {
                     edgeBrowsingTask = null
                 }
 
-                const finalPoints = await this.browser.func.getCurrentPoints()
+                if (this.config.workers.doClaimBonusPoints) {
+                    await this.gapBetweenWorkers()
+                    await this.activities.doClaimBonusPoints()
+                }
+
+                let finalPoints = this.userData.currentPoints ?? initialPoints
+                try {
+                    finalPoints = await this.browser.func.getCurrentPoints()
+                    this.userData.currentPoints = finalPoints
+                } catch (error) {
+                    this.logger.warn(
+                        'main',
+                        'FLOW',
+                        `最终余额查询失败，回退使用当前已记录余额=${finalPoints} | 原因=${error instanceof Error ? error.message : String(error)}`
+                    )
+                }
                 const collectedPoints = finalPoints - initialPoints
 
                 this.logger.info(
@@ -1271,7 +1456,8 @@ export class MicrosoftRewardsBot {
 
                 return {
                     initialPoints,
-                    collectedPoints: collectedPoints || 0
+                    collectedPoints: collectedPoints || 0,
+                    hasIncompleteSearch: this.searchIncompleteForCurrentAccount
                 }
             })
         } finally {
@@ -1284,7 +1470,7 @@ export class MicrosoftRewardsBot {
 
             if (mobileSession) {
                 try {
-                    await closeMobileSession()
+                    await closeMobileSession(mobileLoggedIn)
                 } catch (error) {
                     this.logger.debug(
                         'main',
@@ -1296,7 +1482,7 @@ export class MicrosoftRewardsBot {
 
             if (desktopSession) {
                 try {
-                    await closeDesktopSession()
+                    await closeDesktopSession(desktopLoggedIn)
                 } catch (error) {
                     this.logger.debug(
                         'main',
@@ -1366,8 +1552,7 @@ async function main(): Promise<void> {
 }
 
 main().catch(async error => {
-    const tmpBot = new MicrosoftRewardsBot()
-    tmpBot.logger.error('main', 'MAIN-ERROR', error as Error)
+    console.error('[MAIN-ERROR]', error instanceof Error ? error.stack || error.message : String(error))
     await flushAllWebhooks()
     process.exit(1)
 })

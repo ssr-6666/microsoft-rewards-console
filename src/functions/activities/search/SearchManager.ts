@@ -56,21 +56,21 @@ export class SearchManager {
         return `run (${quota.earned}/${quota.max}, missing ${quota.remaining})`
     }
 
-    searchMobile(account: Account): Promise<number> {
-        return this.search(account, true)
+    searchMobile(account: Account, signal?: AbortSignal): Promise<number> {
+        return this.search(account, true, signal)
     }
 
-    searchDesktop(account: Account): Promise<number> {
-        return this.search(account, false)
+    searchDesktop(account: Account, signal?: AbortSignal): Promise<number> {
+        return this.search(account, false, signal)
     }
 
-    private search(account: Account, isMobile: boolean): Promise<number> {
+    private search(account: Account, isMobile: boolean, signal?: AbortSignal): Promise<number> {
         const platform = isMobile ? 'Mobile' : 'Desktop'
         const page = isMobile ? this.bot.mainMobilePage : this.bot.mainDesktopPage
 
         return executionContext.run({ isMobile, account }, async () => {
             try {
-                return await this.bot.activities.doSearch(page, isMobile)
+                return await this.bot.activities.doSearch(page, isMobile, signal)
             } catch (error) {
                 this.bot.logger.error(
                     'main',
@@ -83,12 +83,12 @@ export class SearchManager {
         })
     }
 
-    async bonusMobile(account: Account): Promise<number> {
+    async bonusMobile(account: Account, signal?: AbortSignal): Promise<number> {
         this.bot.logger.info('main', 'SEARCH-MANAGER', '开始奖励搜索')
 
         const gained = await executionContext.run({ isMobile: true, account }, async () => {
             try {
-                return await this.bot.activities.doBonusSearches(this.bot.mainMobilePage)
+                return await this.bot.activities.doBonusSearches(this.bot.mainMobilePage, signal)
             } catch (error) {
                 this.bot.logger.error(
                     'main',

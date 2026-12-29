@@ -18,7 +18,6 @@ export class BonusTracker implements SearchTracker {
     private offerId = ''
     private max = 0
     private current = 0
-    private balance = 0
 
     constructor(
         private bot: MicrosoftRewardsBot,
@@ -54,7 +53,6 @@ export class BonusTracker implements SearchTracker {
         this.offerId = offer.offerId
         this.max = offer.pointProgressMax
         this.current = offer.pointProgress
-        this.balance = dashboard.userStatus.availablePoints
         this.started = true
 
         this.bot.logger.info(
@@ -66,19 +64,11 @@ export class BonusTracker implements SearchTracker {
     }
 
     async measure(): Promise<number> {
-        let dash: Dashboard
-        try {
-            dash = (await this.bot.browser.func.getDashboardData()).dashboard
-        } catch {
-            return 0
-        }
+        const dash = (await this.bot.browser.func.getDashboardData()).dashboard
 
         const newBalance = dash.userStatus.availablePoints
-        const balanceGain = newBalance - this.balance
-        if (balanceGain > 0) {
+        if (Number.isFinite(newBalance)) {
             this.bot.userData.currentPoints = newBalance
-            this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + balanceGain
-            this.balance = newBalance
         }
 
         const cur = this.findOfferById(dash, this.offerId)
@@ -88,9 +78,12 @@ export class BonusTracker implements SearchTracker {
             return 0
         }
 
-        const gained = cur.pointProgress - this.current
-        if (gained > 0) this.current = cur.pointProgress
-        return Math.max(0, gained)
+        const gained = Math.max(0, cur.pointProgress - this.current)
+        if (gained > 0) {
+            this.current = cur.pointProgress
+            this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gained
+        }
+        return gained
     }
 
     done(): boolean {

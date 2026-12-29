@@ -93,8 +93,15 @@ export class SearchQueryQueue {
         return topic
     }
 
+    private static readonly MAX_REFILLS = 3
+
     private async refillTopics(): Promise<number> {
-        const topics = await this.queryCore.getConfiguredSearchTopics(this.refillCount > 0)
+        if (this.refillCount >= SearchQueryQueue.MAX_REFILLS) {
+            return 0
+        }
+        const forceRefresh = this.refillCount > 0
+        const includeAllFallback = this.refillCount > 0
+        const topics = await this.queryCore.getConfiguredSearchTopics(forceRefresh, includeAllFallback)
         this.refillCount++
         this.topics = topics.filter(topic => {
             const key = normalizeQueryKey(topic)
@@ -104,7 +111,7 @@ export class SearchQueryQueue {
         this.bot.logger.debug(
             this.bot.isMobile,
             'QUERY-QUEUE',
-            `主题池已补充 | 接收=${topics.length} | 入队=${this.topics.length} | 此前已见=${this.seenTopics.size}`
+            `主题池已补充 | 次数=${this.refillCount}/${SearchQueryQueue.MAX_REFILLS} | 全源兜底=${includeAllFallback} | 接收=${topics.length} | 入队=${this.topics.length} | 此前已见=${this.seenTopics.size}`
         )
         return this.topics.length
     }

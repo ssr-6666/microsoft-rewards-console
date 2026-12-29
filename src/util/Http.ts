@@ -16,6 +16,11 @@ export interface HttpRequestConfig {
     timeout?: number
     responseType?: 'json' | 'text'
     retries?: number
+    signal?: AbortSignal
+}
+
+export interface HttpClientOptions {
+    ignoreTlsErrors?: boolean
 }
 
 export interface HttpResponse<T = unknown> {
@@ -81,7 +86,8 @@ function toInit(config: HttpRequestConfig): { url: string; init: ImpitRequestIni
         method: (config.method ?? 'GET').toUpperCase() as HttpMethod,
         headers,
         body,
-        timeout: config.timeout ?? DEFAULT_TIMEOUT
+        timeout: config.timeout ?? DEFAULT_TIMEOUT,
+        ...(config.signal ? { signal: config.signal } : {})
     }
 
     return { url, init }
@@ -160,9 +166,35 @@ async function toResponse<T>(res: ImpitResponse, config: HttpRequestConfig): Pro
     }
 }
 
-function backoff(retry: number): Promise<void> {
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true
+    if (error instanceof Error && (error.name === 'AbortError' || /abort/i.test(error.message))) return true
+    return false
+}
+
+function backoff(retry: number, signal?: AbortSignal): Promise<void> {
     const ms = RETRY_BASE_DELAY * 2 ** (retry - 1) + Math.floor(Math.random() * 250)
-    return new Promise(resolve => setTimeout(resolve, ms))
+    if (!signal) {
+        return new Promise(resolve => setTimeout(resolve, ms))
+    }
+    if (signal.aborted) {
+        const err = new Error('Request aborted')
+        err.name = 'AbortError'
+        return Promise.reject(err)
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer)
+            const err = new Error('Request aborted')
+            err.name = 'AbortError'
+            reject(err)
+        }
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort)
+            resolve()
+        }, ms)
+        signal.addEventListener('abort', onAbort, { once: true })
+    })
 }
 
 async function send<T>(
@@ -175,6 +207,12 @@ async function send<T>(
     const maxRetries = Number.isFinite(configuredRetries) ? Math.max(0, Math.floor(configuredRetries)) : MAX_RETRIES
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (config.signal?.aborted) {
+            const err = new Error('Request aborted')
+            err.name = 'AbortError'
+            throw err
+        }
+
         let responseStatus: number | undefined
 
         try {
@@ -194,6 +232,8 @@ async function send<T>(
             error.status = out.status
             throw error
         } catch (error) {
+            if (isAbortError(error, config.signal)) throw sanitizeErrorForThrow(error)
+
             const status = (error as { status?: number })?.status ?? responseStatus
             const permanentClientError =
                 typeof status === 'number' &&
@@ -205,7 +245,7 @@ async function send<T>(
 
             if (permanentClientError || attempt >= maxRetries) throw sanitizeErrorForThrow(error)
 
-            await backoff(attempt + 1)
+            await backoff(attempt + 1, config.signal)
         }
     }
 
@@ -217,14 +257,25 @@ class HttpClient {
     private direct?: Impit
     private account: AccountProxy
     private defaultHeaders: Record<string, unknown>
+    private ignoreTlsErrors: boolean
 
-    constructor(account: AccountProxy, defaultHeaders: Record<string, unknown> = {}) {
+    constructor(
+        account: AccountProxy,
+        defaultHeaders: Record<string, unknown> = {},
+        options: HttpClientOptions = {}
+    ) {
         this.account = account
         this.defaultHeaders = { ...defaultHeaders }
+        this.ignoreTlsErrors = Boolean(options.ignoreTlsErrors)
 
         const proxyUrl = this.account.url && this.account.proxyHttp ? this.buildProxyUrl(this.account) : undefined
 
-        this.instance = new Impit({ browser: 'chrome', proxyUrl, timeout: DEFAULT_TIMEOUT })
+        this.instance = new Impit({
+            browser: 'chrome',
+            proxyUrl,
+            timeout: DEFAULT_TIMEOUT,
+            ...(this.ignoreTlsErrors ? { ignoreTlsErrors: true } : {})
+        })
     }
 
     public setDefaultHeaders(headers: Record<string, unknown>): void {

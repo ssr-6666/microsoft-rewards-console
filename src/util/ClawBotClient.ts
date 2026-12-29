@@ -32,8 +32,27 @@ export interface ClawBotAuth {
 export type ClawBotSendResult = 'ok' | 'expired' | 'needs-activation' | 'error'
 
 export function resolveClawBotAuthFile(customPath?: string): string {
-    if (customPath) return path.resolve(customPath)
-    return path.join(getProjectRoot(), 'clawbot-auth.json')
+    const projectRoot = path.resolve(getProjectRoot())
+    const trimmed = customPath?.trim()
+    if (!trimmed) return path.join(projectRoot, 'clawbot-auth.json')
+
+    if (
+        trimmed.includes('\0') ||
+        path.isAbsolute(trimmed) ||
+        path.win32.isAbsolute(trimmed) ||
+        path.posix.isAbsolute(trimmed) ||
+        /^[a-zA-Z]:/.test(trimmed) ||
+        trimmed.split(/[\\/]+/).some(seg => seg === '..')
+    ) {
+        throw new Error(`Invalid clawbot.authFile (must be a relative path inside projectRoot): ${trimmed}`)
+    }
+
+    const resolved = path.resolve(projectRoot, trimmed)
+    const relative = path.relative(projectRoot, resolved)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        throw new Error(`Invalid clawbot.authFile (escapes projectRoot): ${trimmed}`)
+    }
+    return resolved
 }
 
 export function loadClawBotAuth(customPath?: string): ClawBotAuth | null {
@@ -147,8 +166,14 @@ export async function sendClawBotText(auth: ClawBotAuth, text: string): Promise<
         const ret = resp?.ret ?? 0
         if (ret === 0) return 'ok'
         if (ret === -14) return 'expired'
-        // -2: prepare failed —— context_token 缺失或已失效（也与限频共用错误码）
-        if (ret === -2) return 'needs-activation'
+        // -2 与限频共用错误码：仅当明确缺少 contextToken 或错误信息未指明限频时才判为 needs-activation
+        if (ret === -2) {
+            const errmsg = String(resp?.errmsg ?? '')
+            if (/freq|rate|limit|too\s*many|频繁|限频/i.test(errmsg)) {
+                return 'error'
+            }
+            return 'needs-activation'
+        }
         return 'error'
     } catch (err) {
         const status = (err as { status?: number })?.status
@@ -423,6 +448,8 @@ export async function waitForClawBotActivation(
     timeoutMs = 2 * 60 * 1000
 ): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
+    let errorBackoffMs = 2000
+
     while (Date.now() < deadline) {
         try {
             const resp = await iLinkPost<GetUpdatesResponse>(
@@ -434,6 +461,12 @@ export async function waitForClawBotActivation(
                 { token: auth.token, timeout: QR_LONG_POLL_TIMEOUT_MS }
             )
 
+            errorBackoffMs = 2000
+            if (resp?.ret === -14) {
+                log('ClawBot 凭证已过期，停止激活等待')
+                return false
+            }
+
             if (resp?.get_updates_buf) auth.getUpdatesBuf = resp.get_updates_buf
             const msg = resp?.msgs?.find(m => m?.context_token)
             if (msg?.context_token) {
@@ -443,8 +476,17 @@ export async function waitForClawBotActivation(
                 log('✅ 已收到激活消息，ClawBot 推送通道就绪')
                 return true
             }
-        } catch {
-            // 长轮询超时或网络抖动，继续等待
+        } catch (err) {
+            const status = (err as { status?: number; response?: { status?: number } })?.status ??
+                (err as { response?: { status?: number } })?.response?.status
+            if (status === 401 || status === 403) {
+                log(`ClawBot 激活轮询鉴权失败 (HTTP ${status})，中止等待`)
+                return false
+            }
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) break
+            await new Promise(resolve => setTimeout(resolve, Math.min(errorBackoffMs, remaining)))
+            errorBackoffMs = Math.min(errorBackoffMs * 2, 10000)
         }
     }
     return false

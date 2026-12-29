@@ -104,9 +104,15 @@ export class ProcessManager extends EventEmitter {
         child.stderr?.on('data', d => this._ingest('stderr', d))
 
         child.once('spawn', () => {
-            this.state = 'running'
-            this._controllerLog('info', `Run started (pid ${this.pid}).`)
-            this._emitStatus('running')
+            if (this.state === 'stopping') {
+                this._killTree('SIGKILL')
+                return
+            }
+            if (this.state === 'starting') {
+                this.state = 'running'
+                this._controllerLog('info', `Run started (pid ${this.pid}).`)
+                this._emitStatus('running')
+            }
         })
 
         child.once('error', error => {
@@ -115,7 +121,8 @@ export class ProcessManager extends EventEmitter {
             this._finalize(null, null, msg)
         })
 
-        child.once('exit', (code, signal) => this._finalize(code, signal))
+        // 监听 close 而非 exit，确保 stdout/stderr 尾部日志（ACCOUNT-END / RUN-END）完整消费后再结算
+        child.once('close', (code, signal) => this._finalize(code, signal))
 
         return { pid: this.pid, startedAt: this.startedAt, command: this.command, args }
     }

@@ -35,18 +35,18 @@ export default class Activities {
         this.bot = bot
     }
 
-    doSearch = async (page: Page, isMobile: boolean): Promise<number> => {
+    doSearch = async (page: Page, isMobile: boolean, signal?: AbortSignal): Promise<number> => {
         if (this.bot.config.experimental.apiSearch) {
             return await new ApiSearch(this.bot).doSearch(isMobile)
         }
-        return await new BrowserSearch(this.bot).doSearch(page, isMobile)
+        return await new BrowserSearch(this.bot).doSearch(page, isMobile, signal)
     }
 
-    doBonusSearches = async (page: Page): Promise<number> => {
+    doBonusSearches = async (page: Page, signal?: AbortSignal): Promise<number> => {
         if (this.bot.config.experimental.apiSearch) {
             return await new ApiSearch(this.bot).doBonusSearches()
         }
-        return await new BrowserSearch(this.bot).doBonusSearches(page)
+        return await new BrowserSearch(this.bot).doBonusSearches(page, signal)
     }
 
     doSearchOnBing = async (promotion: BasePromotion, page: Page): Promise<void> => {
@@ -88,9 +88,9 @@ export default class Activities {
         await ensureStreakProtection.ensureStreakProtection()
     }
 
-    doClaimReward = async (child: QuestChild, parentId: string): Promise<void> => {
+    doClaimReward = async (child: QuestChild, parentId: string): Promise<boolean> => {
         const claimReward = new ClaimReward(this.bot)
-        await claimReward.claimReward(child, parentId)
+        return await claimReward.claimReward(child, parentId)
     }
 
     doActivateSearchPerk = async (data: DashboardData): Promise<void> => {

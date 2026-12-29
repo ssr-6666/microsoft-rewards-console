@@ -74,14 +74,33 @@ export class ReadToEarn extends BaseActivity {
                 )
 
                 const newBalance = Number(response?.data?.response?.balance ?? oldBalance)
-                const gainedPoints = newBalance - oldBalance
+                const rawDelta = newBalance - oldBalance
 
                 this.bot.logger.debug(
                     this.bot.isMobile,
                     'READ-TO-EARN',
-                    `文章后的积分变化 | article=${i + 1}/${articleCount} | previousBalance=${oldBalance} | currentBalance=${newBalance} | pointsGained=${gainedPoints}`
+                    `文章后的积分变化 | article=${i + 1}/${articleCount} | previousBalance=${oldBalance} | currentBalance=${newBalance} | pointsGained=${Math.max(0, rawDelta)}`
                 )
 
+                if (Number.isFinite(newBalance)) {
+                    this.bot.userData.currentPoints = newBalance
+                }
+
+                // 若中途发生兑换导致余额下降，先更新本地余额基线继续尝试下一篇，而非直接中止丢失全天读文积分
+                if (rawDelta < 0) {
+                    oldBalance = newBalance
+                    this.bot.logger.info(
+                        this.bot.isMobile,
+                        'READ-TO-EARN',
+                        `检测到余额下降（可能中途发生积分变动），已同步最新余额基线=${newBalance} 并继续读文`
+                    )
+                    if (i < articleCount - 1) {
+                        await this.bot.utils.wait(this.bot.utils.randomDelay(delayMin, delayMax))
+                    }
+                    continue
+                }
+
+                const gainedPoints = rawDelta
                 if (gainedPoints <= 0) {
                     this.bot.logger.info(
                         this.bot.isMobile,
@@ -91,7 +110,6 @@ export class ReadToEarn extends BaseActivity {
                     break
                 }
 
-                this.bot.userData.currentPoints = newBalance
                 this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gainedPoints
                 totalGained += gainedPoints
                 articlesRead = i + 1

@@ -210,8 +210,16 @@ class Browser {
                     )
                 }
 
+                const preparedDesktopFingerprint = !this.bot.isMobile
+                    ? this.bot.getPreparedDesktopFingerprint()
+                    : undefined
+                const canReusePreparedDesktop =
+                    Boolean(preparedDesktopFingerprint) &&
+                    fingerprintMatchesLocale(preparedDesktopFingerprint!, this.bot.accountLocale)
+
                 fingerprint =
                     (reuseFingerprint && savedFingerprint) ||
+                    (canReusePreparedDesktop && preparedDesktopFingerprint) ||
                     (await this.generateFingerprint(this.bot.isMobile))
 
                 const screen = fingerprint.fingerprint.screen
@@ -360,20 +368,24 @@ class Browser {
                 }
             })
 
-            const brandsHeader = native.brands?.map(b => `"${b.brand}";v="${b.version}"`).join(', ')
-            const fullVersionList = native.high?.fullVersionList
-            const fullHeader = fullVersionList?.map(b => `"${b.brand}";v="${b.version}"`).join(', ')
+            const sanitizeBrand = (b: { brand: string; version: string }) =>
+                /headlesschrome/i.test(b.brand) ? { ...b, brand: 'Google Chrome' } : b
+            const safeUserAgent = native.userAgent.replace(/HeadlessChrome\//gi, 'Chrome/')
+            const safeBrands = native.brands?.map(sanitizeBrand)
+            const safeFullVersionList = native.high?.fullVersionList?.map(sanitizeBrand)
+            const brandsHeader = safeBrands?.map(b => `"${b.brand}";v="${b.version}"`).join(', ')
+            const fullHeader = safeFullVersionList?.map(b => `"${b.brand}";v="${b.version}"`).join(', ')
 
             return {
                 fingerprint: {
                     navigator: {
-                        userAgent: native.userAgent,
+                        userAgent: safeUserAgent,
                         language: native.language
                     },
                     screen: { width: 1920, height: 1080, devicePixelRatio: 1 }
                 },
                 headers: {
-                    'user-agent': native.userAgent,
+                    'user-agent': safeUserAgent,
                     'accept-language': this.bot.accountLocale.acceptLanguage,
                     ...(brandsHeader && { 'sec-ch-ua': brandsHeader }),
                     ...(fullHeader && { 'sec-ch-ua-full-version-list': fullHeader }),

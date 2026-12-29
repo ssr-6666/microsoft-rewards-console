@@ -54,7 +54,9 @@ function unquote(value) {
     const first = value[0]
     const last = value[value.length - 1]
     if (first === '"' && last === '"') {
-      return value.slice(1, -1).replace(/\\(["\\])/g, '$1')
+      return value
+        .slice(1, -1)
+        .replace(/\\(["\\ntr])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch))
     }
     if (first === "'" && last === "'") {
       return value.slice(1, -1)
@@ -73,17 +75,15 @@ export function listAccounts(envPath) {
 
   lines.forEach((line, index) => {
     const parsed = parseLine(line)
-    if (!parsed) return
-    // Commented-out template lines do not define an account
-    if (parsed.commented && !bySlot.has(parsed.slot)) return
+    if (!parsed || parsed.commented) return
     if (!bySlot.has(parsed.slot)) {
       bySlot.set(parsed.slot, { slot: Number(parsed.slot), index, values: {}, secrets: {} })
     }
     const acc = bySlot.get(parsed.slot)
     if (SECRET_FIELDS.has(parsed.field)) {
-      acc.secrets[parsed.field] = parsed.commented ? false : parsed.value.length > 0
+      acc.secrets[parsed.field] = parsed.value.length > 0
     } else {
-      acc.values[parsed.field] = parsed.commented ? '' : unquote(parsed.value)
+      acc.values[parsed.field] = unquote(parsed.value)
     }
   })
 
@@ -91,16 +91,20 @@ export function listAccounts(envPath) {
     .sort((a, b) => a.slot - b.slot)
     .map((acc) => {
       const v = acc.values
+      const proxyUrl = v.PROXY_URL || ''
+      const hasExplicitProxyHttp = v.PROXY_HTTP !== undefined && v.PROXY_HTTP !== ''
       return {
         slot: acc.slot,
         email: v.EMAIL || '',
         recoveryEmail: v.RECOVERY_EMAIL || '',
         geoLocale: v.GEO_LOCALE || '',
         langCode: v.LANG_CODE || '',
-        proxyUrl: v.PROXY_URL || '',
+        proxyUrl,
         proxyUsername: v.PROXY_USERNAME || '',
         proxyPort: v.PROXY_PORT || '',
-        proxyHttp: String(v.PROXY_HTTP || '').toLowerCase() === 'true',
+        proxyHttp: hasExplicitProxyHttp
+          ? ['1', 'true', 'yes', 'on'].includes(String(v.PROXY_HTTP).toLowerCase())
+          : Boolean(proxyUrl),
         saveFingerprintMobile: String(v.SAVE_FINGERPRINT_MOBILE || '').toLowerCase() === 'true',
         saveFingerprintDesktop: String(v.SAVE_FINGERPRINT_DESKTOP || '').toLowerCase() === 'true',
         secrets: acc.secrets

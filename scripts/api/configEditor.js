@@ -31,8 +31,35 @@ async function loadBotValidator(projectRoot, override) {
     try {
         const mod = await import(pathToFileURL(path.resolve(modPath)).href)
         const m = mod.default && !mod.validateConfig ? mod.default : mod
-        if (m.ConfigSchema && typeof m.ConfigSchema.parse === 'function') {
-            return { via: 'bot-ConfigSchema', run: cfg => m.ConfigSchema.parse(cfg) }
+        if (m.ConfigSchema && typeof m.ConfigSchema.safeParse === 'function') {
+            const getAtPath = (obj, issuePath) => {
+                let cur = obj
+                for (const seg of issuePath || []) {
+                    if (cur == null || typeof cur !== 'object') return undefined
+                    cur = cur[seg]
+                }
+                return cur
+            }
+            return {
+                via: 'bot-ConfigSchema',
+                run: cfg => {
+                    const direct = m.ConfigSchema.safeParse(cfg)
+                    if (direct.success) {
+                        // 仅校验合法性，保留用户原配置结构（含未知自定义键，不把缺省键写脏盘）
+                        return cfg
+                    }
+                    // 对缺少新增必填字段的旧版 config.json，仅当所有报错路径在原始 cfg 中均为 undefined 时
+                    // 才以 validateConfig 补齐默认值验证；若用户填写了非法值则严格拒绝
+                    const onlyMissingIssues =
+                        direct.error.issues.length > 0 &&
+                        direct.error.issues.every(issue => getAtPath(cfg, issue.path) === undefined)
+                    if (onlyMissingIssues && typeof m.validateConfig === 'function') {
+                        m.validateConfig(cfg)
+                        return cfg
+                    }
+                    throw direct.error
+                }
+            }
         }
         if (typeof m.validateConfig === 'function') {
             return { via: 'bot-validateConfig', run: cfg => m.validateConfig(cfg) }
@@ -193,6 +220,14 @@ function structuralValidate(cfg) {
                 if (key in cfg.webhook && !isObject(cfg.webhook[key])) {
                     errors.push(`webhook.${key} must be an object`)
                 }
+            }
+            if (
+                isObject(cfg.webhook.clawbot) &&
+                typeof cfg.webhook.clawbot.authFile === 'string' &&
+                cfg.webhook.clawbot.authFile.trim() !== '' &&
+                !isSafeRelativeSessionPath(cfg.webhook.clawbot.authFile)
+            ) {
+                errors.push('webhook.clawbot.authFile must be a relative path within the project directory')
             }
         }
     }

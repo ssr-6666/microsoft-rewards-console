@@ -100,7 +100,11 @@ export function loadEnvFile(projectRoot) {
             continue
         }
         let value = trimmed.slice(eq + 1).trim()
-        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+            value = value
+                .slice(1, -1)
+                .replace(/\\(["\\ntr])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch))
+        } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
             value = value.slice(1, -1)
         }
         if (value.includes('\0')) continue

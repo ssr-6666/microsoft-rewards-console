@@ -3,6 +3,7 @@ import { BaseActivity } from '../BaseActivity'
 import { activateSearchOnBing, findSearchOnBingOffer, getSearchOnBingQueries } from './SearchOnBingShared'
 import { submitBingSearchQuery } from './BingSearchInput'
 import { URLs } from '../../../constants/urls'
+import { isBrowserClosedError } from '../../../util/Utils'
 
 import type { BasePromotion } from '../../../interface/DashboardData'
 
@@ -57,8 +58,11 @@ export class SearchOnBing extends BaseActivity {
                 'SEARCH-ON-BING',
                 `doSearchOnBing 中出现错误 | offerId=${offerId} | 错误信息=${error instanceof Error ? error.message : String(error)}`
             )
+            if (isBrowserClosedError(error)) throw error
         } finally {
-            await page.goto(URLs.rewards.earn).catch(() => {})
+            if (!page.isClosed()) {
+                await page.goto(URLs.rewards.earn).catch(() => {})
+            }
         }
     }
 
@@ -132,6 +136,7 @@ export class SearchOnBing extends BaseActivity {
                     'SEARCH-ON-BING-SEARCH',
                     `搜索循环中出错 | 查询="${query}" | 错误信息=${error instanceof Error ? error.message : String(error)}`
                 )
+                if (isBrowserClosedError(error)) throw error
             } finally {
                 if (!this.success && index < queries.length - 1) {
                     await this.bot.utils.wait(this.bot.utils.randomDelay(5000, 15000))

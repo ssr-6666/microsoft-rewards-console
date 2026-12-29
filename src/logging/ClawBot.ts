@@ -34,10 +34,15 @@ export async function sendClawBot(config: WebhookClawBotConfig, content: string)
                 clearClawBotAuth(config.authFile)
                 console.warn('[ClawBot] 凭证已过期并清除，下次运行时将重新弹出扫码登录')
             } else if (result === 'needs-activation') {
-                // context_token 缺失或失效（ret=-2）：清除后等待下次启动时重新激活
-                auth.contextToken = undefined
-                saveClawBotAuth(auth, config.authFile)
-                console.warn('[ClawBot] 推送上下文失效，本次跳过；下次运行时请在微信给「微信 ClawBot」发一条消息完成激活')
+                // ret=-2 可能由临时限频或 context_token 失效触发；仅在交互模式才主动清空以便重激活，
+                // 后台非 TTY 模式下保留已有 contextToken，避免一次限频导致后台推送永久瘫痪
+                if (process.stdin.isTTY) {
+                    auth.contextToken = undefined
+                    saveClawBotAuth(auth, config.authFile)
+                }
+                console.warn(
+                    '[ClawBot] 推送返回 ret=-2（可能触发限频或推送上下文失效），本次跳过；如持续失败请在终端运行并给「微信 ClawBot」发消息重新激活'
+                )
             } else if (result === 'error') {
                 console.warn('[ClawBot] 发送失败，已跳过（不影响任务运行）')
             }

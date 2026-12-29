@@ -58,7 +58,26 @@ export class ApiSearch extends BaseActivity {
                 performed++
 
                 if (!res.ig) {
-                    this.bot.logger.warn(isMobile, 'SEARCH-BING', `查询 "${query}" 无 IG - 跳过`)
+                    stagnant++
+                    this.bot.logger.warn(
+                        isMobile,
+                        'SEARCH-BING',
+                        `查询 "${query}" 无 IG (${stagnant}/${STAGNANT_LIMIT}) - 跳过`
+                    )
+                    if (stagnant >= STAGNANT_LIMIT) {
+                        this.bot.logger.warn(
+                            isMobile,
+                            'SEARCH-BING',
+                            `连续 ${STAGNANT_LIMIT} 次搜索无 IG/未得分，中止以避免高频请求风控`
+                        )
+                        break
+                    }
+                    await this.bot.utils.wait(
+                        this.bot.utils.randomDelay(
+                            this.bot.config.searchSettings.searchDelay.min,
+                            this.bot.config.searchSettings.searchDelay.max
+                        )
+                    )
                     continue
                 }
 
@@ -156,10 +175,14 @@ export class ApiSearch extends BaseActivity {
                 )
             }
 
+            if (remainingPoints > 0 && (totalGained === 0 || stagnant >= STAGNANT_LIMIT || performed >= MAX_SEARCHES)) {
+                this.bot.searchIncompleteForCurrentAccount = true
+            }
+
             this.bot.logger.info(
                 isMobile,
                 'SEARCH-BING',
-                `Bing 搜索完成 | 获得积分=${totalGained} | 当前余额=${this.bot.userData.currentPoints} | 原余额=${startBalance} | 搜索次数=${performed}`
+                `必应搜索完成 | 获得积分=${totalGained} | 当前余额=${this.bot.userData.currentPoints} | 原余额=${startBalance} | 搜索次数=${performed} | remaining=${remainingPoints}`
             )
             return totalGained
         } catch (error) {
@@ -207,7 +230,21 @@ export class ApiSearch extends BaseActivity {
                 performed++
 
                 if (!res.ig) {
-                    this.bot.logger.warn(isMobile, tracker.context, `查询 "${query}" 无 IG - 跳过`)
+                    stagnant++
+                    this.bot.logger.warn(
+                        isMobile,
+                        tracker.context,
+                        `查询 "${query}" 无 IG (${stagnant}/${tracker.stagnantLimit}) - 跳过`
+                    )
+                    if (stagnant >= tracker.stagnantLimit) {
+                        break
+                    }
+                    await this.bot.utils.wait(
+                        this.bot.utils.randomDelay(
+                            this.bot.config.searchSettings.searchDelay.min,
+                            this.bot.config.searchSettings.searchDelay.max
+                        )
+                    )
                     continue
                 }
 

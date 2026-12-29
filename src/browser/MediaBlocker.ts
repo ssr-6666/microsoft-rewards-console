@@ -65,11 +65,11 @@ export async function configureMediaBlocking(bot: MicrosoftRewardsBot, context: 
         })()
 
         if (state.enabled && !authenticationPage && BLOCKED_RESOURCE_TYPES.has(request.resourceType())) {
-            await route.abort()
+            await route.abort().catch(() => {})
             return
         }
 
-        await route.fallback()
+        await route.fallback().catch(() => {})
     })
     mediaBlockingState.set(context, state)
 

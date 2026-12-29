@@ -244,18 +244,17 @@ function getLastSuccessPath(projectRoot = PROJECT_ROOT) {
     return path.join(projectRoot, 'logs', 'last-success.txt')
 }
 
-export function readDailyStatus(projectRoot = PROJECT_ROOT) {
-    const today = todayKey()
+export function readDailyStatus(projectRoot = PROJECT_ROOT, targetDateKey = todayKey()) {
     const filePath = getDailyStatusPath(projectRoot)
     if (fs.existsSync(filePath)) {
         try {
             const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-            if (parsed?.date === today && parsed?.completed && typeof parsed.completed === 'object') {
-                return { date: today, completed: parsed.completed }
+            if (parsed?.date === targetDateKey && parsed?.completed && typeof parsed.completed === 'object') {
+                return { date: targetDateKey, completed: parsed.completed }
             }
         } catch {}
     }
-    return { date: today, completed: {} }
+    return { date: targetDateKey, completed: {} }
 }
 
 function writeDailyStatus(projectRoot, data) {
@@ -265,18 +264,18 @@ function writeDailyStatus(projectRoot, data) {
     } catch {}
 }
 
-export function clearGlobalLastSuccessIfToday(projectRoot = PROJECT_ROOT) {
+export function clearGlobalLastSuccessIfToday(projectRoot = PROJECT_ROOT, targetDateKey = todayKey()) {
     const filePath = getLastSuccessPath(projectRoot)
     try {
-        if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8').trim() === todayKey()) {
+        if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8').trim() === targetDateKey) {
             fs.unlinkSync(filePath)
         }
     } catch {}
 }
 
-export function syncGlobalLastSuccess(projectRoot = PROJECT_ROOT, accounts = null) {
+export function syncGlobalLastSuccess(projectRoot = PROJECT_ROOT, accounts = null, targetDateKey = todayKey()) {
     const list = accounts ?? getActiveAccounts(projectRoot)
-    const daily = readDailyStatus(projectRoot)
+    const daily = readDailyStatus(projectRoot, targetDateKey)
     const allDone =
         list.length > 0 &&
         list.every(acc => Boolean(daily.completed[String(acc.email || '').trim().toLowerCase()]))
@@ -284,9 +283,9 @@ export function syncGlobalLastSuccess(projectRoot = PROJECT_ROOT, accounts = nul
     const stateFile = getLastSuccessPath(projectRoot)
     if (allDone) {
         fs.mkdirSync(path.dirname(stateFile), { recursive: true })
-        fs.writeFileSync(stateFile, todayKey(), 'utf8')
+        fs.writeFileSync(stateFile, targetDateKey, 'utf8')
     } else {
-        clearGlobalLastSuccessIfToday(projectRoot)
+        clearGlobalLastSuccessIfToday(projectRoot, targetDateKey)
     }
     return allDone
 }
@@ -294,7 +293,12 @@ export function syncGlobalLastSuccess(projectRoot = PROJECT_ROOT, accounts = nul
 export function markAccountCompletedToday(projectRoot = PROJECT_ROOT, email, meta = {}) {
     const key = String(email || '').trim().toLowerCase()
     if (!key) return null
-    const daily = readDailyStatus(projectRoot)
+    const targetDateKey = meta.dateKey || todayKey()
+    // 若跨午夜结束（任务启动于昨日，当前已是次日），不覆写或误标次日的完成记录
+    if (targetDateKey !== todayKey()) {
+        return readDailyStatus(projectRoot, todayKey())
+    }
+    const daily = readDailyStatus(projectRoot, targetDateKey)
     daily.completed[key] = {
         email: String(email).trim(),
         at: new Date().toISOString(),
@@ -386,7 +390,11 @@ export function readRawEnvMap(projectRoot = PROJECT_ROOT) {
         if (eq === -1) continue
         const key = trimmed.slice(0, eq).trim()
         let val = trimmed.slice(eq + 1).trim()
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+            val = val
+                .slice(1, -1)
+                .replace(/\\(["\\ntr])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch))
+        } else if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
             val = val.slice(1, -1)
         }
         map[key] = val
@@ -957,24 +965,29 @@ $n.Dispose()
 const PID_VERIFY_TTL_MS = 15000
 const pidVerifyCache = new Map()
 
+const CURRENT_NODE_EXE = path.basename(process.execPath || (process.platform === 'win32' ? 'node.exe' : 'node'))
+
 function queryProcessExeWin32(pid) {
     try {
         const out = execFileSync(
             resolveSystemBin('tasklist.exe'),
             ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
-            { encoding: 'utf8', timeout: 2000, windowsHide: true }
+            { encoding: 'utf8', timeout: 2500, windowsHide: true }
         )
         for (const line of String(out || '').split(/\r?\n/)) {
             const match = /^"([^"]+)","(\d+)"/.exec(line.trim())
             if (match && Number(match[2]) === pid) {
-                return match[1].toLowerCase()
+                return { status: 'found', exe: match[1].toLowerCase() }
             }
         }
-    } catch {}
-    return null
+        return { status: 'not-found', exe: null }
+    } catch {
+        // 高负载下 tasklist 超时或偶发失败：保守视为未知，不直接判定进程死亡
+        return { status: 'error', exe: null }
+    }
 }
 
-export function isPidAlive(pid, expectedExe = 'node.exe', { bypassCache = false } = {}) {
+export function isPidAlive(pid, expectedExe = CURRENT_NODE_EXE, { bypassCache = false } = {}) {
     const n = Number(pid)
     if (!Number.isInteger(n) || n <= 0) return false
     try {
@@ -984,7 +997,7 @@ export function isPidAlive(pid, expectedExe = 'node.exe', { bypassCache = false 
         return false
     }
 
-    const normalizedExpected = String(expectedExe || 'node.exe').trim().toLowerCase()
+    const normalizedExpected = String(expectedExe || CURRENT_NODE_EXE).trim().toLowerCase()
     if (n === process.pid) {
         return path.basename(process.execPath).toLowerCase() === normalizedExpected
     }
@@ -994,9 +1007,17 @@ export function isPidAlive(pid, expectedExe = 'node.exe', { bypassCache = false 
         return cached.exe === normalizedExpected
     }
 
-    const actualExe = queryProcessExeWin32(n)
-    if (actualExe && actualExe === normalizedExpected) {
-        pidVerifyCache.set(n, { exe: actualExe, verifiedAt: Date.now() })
+    const queried = queryProcessExeWin32(n)
+    if (queried.status === 'found') {
+        if (queried.exe === normalizedExpected) {
+            pidVerifyCache.set(n, { exe: queried.exe, verifiedAt: Date.now() })
+            return true
+        }
+        pidVerifyCache.delete(n)
+        return false
+    }
+    if (queried.status === 'error') {
+        // process.kill(pid, 0) 已确认存活且 tasklist 异常，保守视为存活避免误删有效锁
         return true
     }
 
@@ -1015,30 +1036,43 @@ export function getRunLockPath(projectRoot = PROJECT_ROOT) {
 export function readActiveRunLock(projectRoot = PROJECT_ROOT) {
     const lockPath = getRunLockPath(projectRoot)
     if (!fs.existsSync(lockPath)) return null
-    let rawText = null
+    let rawText
+    let parsed
     try {
         rawText = fs.readFileSync(lockPath, 'utf8')
-        const raw = JSON.parse(rawText)
-        const pid = Number(raw?.pid)
-        const childPid = raw?.childPid != null ? Number(raw.childPid) : null
-        const expectedExe = typeof raw?.exe === 'string' && raw.exe.trim() ? raw.exe.trim() : 'node.exe'
-        const pidAlive = isPidAlive(pid, expectedExe)
-        const childAlive = childPid != null && isPidAlive(childPid, expectedExe)
-        if (pidAlive || childAlive) {
-            return {
-                pid: Number.isInteger(pid) && pid > 0 ? pid : null,
-                childPid: Number.isInteger(childPid) && childPid > 0 ? childPid : null,
-                exe: expectedExe,
-                pidAlive,
-                childAlive,
-                source: raw?.source === 'console' ? 'console' : 'guard',
-                startedAt: raw?.startedAt || null,
-                logFile: raw?.logFile || null
+        parsed = JSON.parse(rawText)
+    } catch {
+        // 可能撞上其他进程刚刚创建/写入的瞬间（EBUSY 或半截 JSON）：仅对超过 5 秒的损坏锁文件执行清理
+        try {
+            const st = fs.statSync(lockPath)
+            if (Date.now() - st.mtimeMs > 5000) {
+                fs.unlinkSync(lockPath)
             }
+        } catch {}
+        return null
+    }
+
+    const pid = Number(parsed?.pid)
+    const childPid = parsed?.childPid != null ? Number(parsed.childPid) : null
+    const expectedExe = typeof parsed?.exe === 'string' && parsed.exe.trim() ? parsed.exe.trim() : CURRENT_NODE_EXE
+    const pidAlive = isPidAlive(pid, expectedExe)
+    const childAlive = childPid != null && isPidAlive(childPid, expectedExe)
+    if (pidAlive || childAlive) {
+        return {
+            pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+            childPid: Number.isInteger(childPid) && childPid > 0 ? childPid : null,
+            exe: expectedExe,
+            pidAlive,
+            childAlive,
+            source: parsed?.source === 'console' ? 'console' : 'guard',
+            startedAt: parsed?.startedAt || null,
+            logFile: parsed?.logFile || null
         }
-    } catch {}
+    }
+
+    // 仅在明确解析出 JSON 且确认持锁进程与子进程均已退出后才删锁
     try {
-        if (rawText === null || fs.readFileSync(lockPath, 'utf8') === rawText) {
+        if (fs.readFileSync(lockPath, 'utf8') === rawText) {
             fs.unlinkSync(lockPath)
         }
     } catch {}
@@ -1060,7 +1094,7 @@ export function acquireRunLock({
         {
             pid,
             childPid,
-            exe: 'node.exe',
+            exe: CURRENT_NODE_EXE,
             source,
             startedAt,
             logFile
@@ -1081,7 +1115,7 @@ export function acquireRunLock({
             fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' })
             return {
                 acquired: true,
-                lock: { pid, childPid, exe: 'node.exe', source, startedAt, logFile }
+                lock: { pid, childPid, exe: CURRENT_NODE_EXE, source, startedAt, logFile }
             }
         } catch (err) {
             if (err?.code !== 'EEXIST') throw err
@@ -1098,7 +1132,7 @@ export function updateRunLock(patch, { projectRoot = PROJECT_ROOT, expectedPid =
     try {
         const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
         if (expectedPid != null && Number(current?.pid) !== Number(expectedPid)) return false
-        const next = { exe: 'node.exe', ...current, ...patch }
+        const next = { exe: CURRENT_NODE_EXE, ...current, ...patch }
         writeFileAtomicSync(lockPath, JSON.stringify(next, null, 2))
         return true
     } catch {
@@ -1120,7 +1154,7 @@ export function releaseRunLock({ projectRoot = PROJECT_ROOT, expectedPid = proce
     }
 }
 
-export function stopProcessTree(pid, expectedExe = 'node.exe') {
+export function stopProcessTree(pid, expectedExe = CURRENT_NODE_EXE) {
     const n = Number(pid)
     if (!Number.isInteger(n) || n <= 0 || !isPidAlive(n, expectedExe, { bypassCache: true })) {
         return Promise.resolve(false)
@@ -1145,20 +1179,26 @@ export function stopProcessTree(pid, expectedExe = 'node.exe') {
     }
 }
 
-export async function stopExternalGuard(projectRoot = PROJECT_ROOT) {
+export async function stopExternalGuard(projectRoot = PROJECT_ROOT, { allowOrphanConsole = false } = {}) {
     const active = readActiveRunLock(projectRoot)
-    if (!active || active.source !== 'guard') {
+    if (!active) {
+        return { stopped: false, reason: '没有正在运行的后台任务。' }
+    }
+    const isAllowed =
+        active.source === 'guard' ||
+        (allowOrphanConsole && active.source === 'console' && active.pid !== process.pid)
+    if (!isAllowed) {
         return { stopped: false, reason: '没有正在运行的开机定时任务。' }
     }
-    const expectedExe = active.exe || 'node.exe'
+    const expectedExe = active.exe || CURRENT_NODE_EXE
     if (active.childPid) await stopProcessTree(active.childPid, expectedExe)
-    if (active.pid) await stopProcessTree(active.pid, expectedExe)
+    if (active.pid && active.pid !== process.pid) await stopProcessTree(active.pid, expectedExe)
     try {
         const lockPath = getRunLockPath(projectRoot)
         if (
             fs.existsSync(lockPath) &&
-            !isPidAlive(active.pid, expectedExe, { bypassCache: true }) &&
-            !isPidAlive(active.childPid, expectedExe, { bypassCache: true })
+            (!active.pid || !isPidAlive(active.pid, expectedExe, { bypassCache: true })) &&
+            (!active.childPid || !isPidAlive(active.childPid, expectedExe, { bypassCache: true }))
         ) {
             const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
             if (Number(current?.pid) === Number(active.pid) && current?.startedAt === active.startedAt) {
@@ -1166,11 +1206,12 @@ export async function stopExternalGuard(projectRoot = PROJECT_ROOT) {
             }
         }
     } catch {}
-    return { stopped: true, pid: active.pid, childPid: active.childPid }
+    return { stopped: true, source: active.source, pid: active.pid, childPid: active.childPid }
 }
 
 function appendGuardLog(line) {
-    const logPath = getGuardLogPath(PROJECT_ROOT)
+    const runDateKey = todayKey()
+    const logPath = getGuardLogPath(PROJECT_ROOT, runDateKey)
     const stamp = new Date().toLocaleString('zh-CN', { hour12: false })
     const text = `[${stamp}] ${line}`
     console.log(text)
@@ -1201,7 +1242,8 @@ async function runCli() {
         }
         targetSlot = parsedSlot
     }
-    const logPath = getGuardLogPath(PROJECT_ROOT)
+    const runDateKey = todayKey()
+    const logPath = getGuardLogPath(PROJECT_ROOT, runDateKey)
 
     if (pruned > 0) {
         appendGuardLog(`[CLEANUP] 已自动清理 ${pruned} 个超过 14 天的历史日志文件。`)
@@ -1378,7 +1420,7 @@ async function runCli() {
         })
     })
 
-    // 按账号精确标记今日已完成状态（邮箱大小写归一化查找）
+    // 按账号精确标记今日已完成状态（邮箱大小写归一化查找；按任务启动日期 runDateKey 归属，防止跨午夜错标次日）
     const accountStatsByLower = new Map(
         Object.entries(runState.accounts || {}).map(([k, v]) => [String(k).trim().toLowerCase(), v])
     )
@@ -1394,15 +1436,18 @@ async function runCli() {
         }
         if (stat?.success === true && stat?.skipped !== true) {
             markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                dateKey: runDateKey,
                 collected: stat.collectedPoints ?? stat.live?.gained ?? 0,
                 balance: stat.finalPoints ?? stat.live?.balance ?? null
             })
             succeededEmails.push(acc.email)
         }
     }
-    // 兜底：若进程以 0 正常退出但日志未命中正则（例如全部配额已为 0），且无报错/风控/跳过/冷却待补刷，也记录完成
+    // 兜底：仅当确认主引擎正常输出了 RUN-END 且无任何报错/风控/跳过/冷却待补刷时才补充标记，
+    // 避免日志过滤或异常静默退出时将失败账号误标为今日已完成
     if (
         exitCode === 0 &&
+        runState.finished === true &&
         !sawBotWarning &&
         !sawLoginError &&
         succeededEmails.length === 0 &&
@@ -1412,6 +1457,7 @@ async function runCli() {
             const stat = getAccountStat(acc.email)
             if (stat?.success !== false && stat?.skipped !== true && stat?.partial !== true && !stat?.searchIncomplete) {
                 markAccountCompletedToday(PROJECT_ROOT, acc.email, {
+                    dateKey: runDateKey,
                     collected: stat?.live?.gained ?? 0,
                     balance: stat?.live?.balance ?? null
                 })
@@ -1420,7 +1466,7 @@ async function runCli() {
         }
     }
 
-    const allDoneNow = syncGlobalLastSuccess(PROJECT_ROOT, result.accounts)
+    const allDoneNow = syncGlobalLastSuccess(PROJECT_ROOT, result.accounts, runDateKey)
     appendGuardLog(
         `主任务结束，退出码=${exitCode} | 本次成功=${succeededEmails.length}/${result.passedAccounts.length}` +
             (searchIncompleteEmails.length ? ` | 搜索冷却待补刷=${searchIncompleteEmails.length}` : '') +

@@ -4,6 +4,7 @@ import { URLs } from '../../../constants/urls'
 import type { ParsedOffer, StreakState } from '../../../browser/ReactFunc'
 import type { AppDashboardData, Promotion } from '../../../interface/AppDashBoardData'
 import type { DashboardData } from '../../../interface/DashboardData'
+import { waitForQuietHours } from '../../../util/Humanize'
 import { BaseActivity } from '../BaseActivity'
 import { EdgeBrowsingProgress, type EdgeBrowsingProgressSnapshot } from './EdgeBrowsingProgress'
 
@@ -59,6 +60,7 @@ interface ActivationTarget extends ParsedOffer {
 
 export class EdgeBrowsing extends BaseActivity {
     private lockedDesktopHeaders: Record<string, string> | null = null
+    private lockedPlatformCookies: { header: string; names: string[] } | null = null
 
     public async run(data: DashboardData, signal?: AbortSignal): Promise<void> {
         const accessToken = this.bot.accessToken
@@ -68,13 +70,20 @@ export class EdgeBrowsing extends BaseActivity {
         }
 
         this.lockedDesktopHeaders = null
+        this.lockedPlatformCookies = null
         try {
-            let profile = await this.getEdgeProfile(accessToken)
-            if (signal?.aborted) return
+            let profile = await this.getEdgeProfile(accessToken, signal)
+            if (signal?.aborted) {
+                this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                return
+            }
 
             if (!this.findPromotion(profile)) {
                 const activation = await this.activate(data, signal)
-                if (signal?.aborted) return
+                if (signal?.aborted) {
+                    this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                    return
+                }
 
                 if (activation === 'absent') {
                     this.bot.logger.info(
@@ -87,8 +96,11 @@ export class EdgeBrowsing extends BaseActivity {
 
                 if (activation === 'failed') return
 
-                profile = await this.getEdgeProfile(accessToken)
-                if (signal?.aborted) return
+                profile = await this.getEdgeProfile(accessToken, signal)
+                if (signal?.aborted) {
+                    this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                    return
+                }
             }
 
             const settings = this.resolveSettings(profile)
@@ -137,14 +149,18 @@ export class EdgeBrowsing extends BaseActivity {
                 )
 
                 if (!(await this.wait(progress.delayBeforeReport(reportNumber), signal))) {
-                    this.bot.logger.debug(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                    this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
                     return
                 }
 
                 let result: ReportResult | null = null
                 try {
-                    result = await this.submitReport(accessToken, settings)
+                    result = await this.submitReport(accessToken, settings, signal)
                 } catch (error) {
+                    if (signal?.aborted) {
+                        this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                        return
+                    }
                     const requestError = error as { status?: number; response?: { status?: number } }
                     const status = requestError.response?.status ?? requestError.status ?? null
                     this.bot.logger.warn(
@@ -156,14 +172,17 @@ export class EdgeBrowsing extends BaseActivity {
                     )
                 }
 
-                if (signal?.aborted) return
+                if (signal?.aborted) {
+                    this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                    return
+                }
                 reportsProcessed = reportNumber
 
                 if (!result) {
                     failedReports += 1
                     this.logProgress(progress.snapshot(reportNumber), acceptedReports, duplicateReports, failedReports)
 
-                    serverComplete = await this.refreshServerCompletion(accessToken, reportNumber, reportCount)
+                    serverComplete = await this.refreshServerCompletion(accessToken, reportNumber, reportCount, signal)
                     if (serverComplete) {
                         this.logServerComplete(
                             reportNumber,
@@ -194,7 +213,7 @@ export class EdgeBrowsing extends BaseActivity {
                 if (result.duplicate) this.bot.logger.warn(this.bot.isMobile, LOG_TAG, message)
                 else this.bot.logger.info(this.bot.isMobile, LOG_TAG, message, 'green')
 
-                serverComplete = await this.refreshServerCompletion(accessToken, reportNumber, reportCount)
+                serverComplete = await this.refreshServerCompletion(accessToken, reportNumber, reportCount, signal)
                 if (serverComplete) {
                     this.logServerComplete(reportNumber, reportCount, acceptedReports, duplicateReports, failedReports)
                     break
@@ -202,7 +221,7 @@ export class EdgeBrowsing extends BaseActivity {
             }
 
             if (!serverComplete && !signal?.aborted) {
-                serverComplete = await this.refreshServerCompletion(accessToken, reportsProcessed, reportCount)
+                serverComplete = await this.refreshServerCompletion(accessToken, reportsProcessed, reportCount, signal)
             }
 
             const finished = progress.snapshot(reportsProcessed)
@@ -224,7 +243,7 @@ export class EdgeBrowsing extends BaseActivity {
             }
         } catch (error) {
             if (signal?.aborted) {
-                this.bot.logger.debug(this.bot.isMobile, LOG_TAG, '后台活动已取消')
+                this.bot.logger.info(this.bot.isMobile, LOG_TAG, '后台活动已取消')
                 return
             }
 
@@ -237,6 +256,7 @@ export class EdgeBrowsing extends BaseActivity {
             )
         } finally {
             this.lockedDesktopHeaders = null
+            this.lockedPlatformCookies = null
         }
     }
 
@@ -245,7 +265,7 @@ export class EdgeBrowsing extends BaseActivity {
             return { ...this.lockedDesktopHeaders }
         }
 
-        const fp = (await this.bot.getDesktopFingerprint?.()) ?? this.bot.fingerprint
+        const fp = await this.bot.getDesktopFingerprint?.()
         const headers = { ...(fp?.headers ?? {}) }
         delete headers['Cookie']
         delete headers['cookie']
@@ -253,12 +273,13 @@ export class EdgeBrowsing extends BaseActivity {
         return { ...headers }
     }
 
-    private async getEdgeProfile(accessToken: string): Promise<AppDashboardData> {
+    private async getEdgeProfile(accessToken: string, signal?: AbortSignal): Promise<AppDashboardData> {
         const headers = await this.getDesktopHeaders()
 
         const response = await this.bot.http.request<AppDashboardData>({
             url: URLs.platform.edgeProfile,
             method: 'GET',
+            signal,
             headers: {
                 ...headers,
                 Authorization: `Bearer ${accessToken}`,
@@ -422,6 +443,11 @@ export class EdgeBrowsing extends BaseActivity {
     }
 
     private async resolveDashboard(fallback: DashboardData): Promise<DashboardData> {
+        // 桌面会话尚未建立（cookies.desktop 为空）时直接复用移动端已获取的仪表板，
+        // 严禁传空数组请求 Flyout 导致服务器返回匿名访客 Cookie 污染移动端会话
+        if (!Array.isArray(this.bot.cookies.desktop) || this.bot.cookies.desktop.length === 0) {
+            return fallback
+        }
         try {
             return await this.bot.browser.func.getDashboardData(this.bot.cookies.desktop)
         } catch {
@@ -612,10 +638,12 @@ export class EdgeBrowsing extends BaseActivity {
     private async refreshServerCompletion(
         accessToken: string,
         reportNumber: number,
-        reportCount: number
+        reportCount: number,
+        signal?: AbortSignal
     ): Promise<boolean> {
+        if (signal?.aborted) return false
         try {
-            const profile = await this.getEdgeProfile(accessToken)
+            const profile = await this.getEdgeProfile(accessToken, signal)
             const promotion = this.findPromotion(profile)
             if (!promotion) {
                 this.bot.logger.debug(
@@ -703,13 +731,18 @@ export class EdgeBrowsing extends BaseActivity {
         return { offerId, activityType, reportIntervalMinutes, promotion }
     }
 
-    private async submitReport(accessToken: string, settings: EdgeBrowsingSettings): Promise<ReportResult> {
+    private async submitReport(
+        accessToken: string,
+        settings: EdgeBrowsingSettings,
+        signal?: AbortSignal
+    ): Promise<ReportResult> {
         const { header: cookieHeader, names: cookieNames } = this.getPlatformCookieHeader()
         const headers = await this.getDesktopHeaders()
 
         const response = await this.bot.http.request<EdgeActivityResponse>({
             url: URLs.platform.activities,
             method: 'POST',
+            signal,
             headers: {
                 ...headers,
                 Authorization: `Bearer ${accessToken}`,
@@ -754,6 +787,13 @@ export class EdgeBrowsing extends BaseActivity {
     }
 
     private getPlatformCookieHeader(): { header: string; names: string[] } {
+        if (this.lockedPlatformCookies) {
+            return {
+                header: this.lockedPlatformCookies.header,
+                names: [...this.lockedPlatformCookies.names]
+            }
+        }
+
         const target = new URL(URLs.platform.activities)
         const allowedNames = new Set(['MUID', 'MC1'])
         const now = Date.now() / 1000
@@ -791,9 +831,16 @@ export class EdgeBrowsing extends BaseActivity {
 
         const desktopCookies = collectValidCookies(this.bot.cookies.desktop)
         const cookies = desktopCookies.length > 0 ? desktopCookies : collectValidCookies(this.bot.cookies.mobile)
-        return {
+        const resolved = {
             header: cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; '),
             names: cookies.map(cookie => cookie.name)
+        }
+        if (resolved.names.length > 0) {
+            this.lockedPlatformCookies = resolved
+        }
+        return {
+            header: resolved.header,
+            names: [...resolved.names]
         }
     }
 
@@ -827,21 +874,26 @@ export class EdgeBrowsing extends BaseActivity {
         )
     }
 
-    private wait(delayMs: number, signal?: AbortSignal): Promise<boolean> {
-        if (signal?.aborted) return Promise.resolve(false)
-        if (!signal) return this.bot.utils.wait(delayMs).then(() => true)
+    private async wait(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+        if (signal?.aborted) return false
+        const waited = !signal
+            ? await this.bot.utils.wait(delayMs).then(() => true)
+            : await new Promise<boolean>(resolve => {
+                  const onAbort = () => {
+                      clearTimeout(timeout)
+                      resolve(false)
+                  }
+                  const timeout = setTimeout(() => {
+                      signal.removeEventListener('abort', onAbort)
+                      resolve(true)
+                  }, delayMs)
 
-        return new Promise(resolve => {
-            const onAbort = () => {
-                clearTimeout(timeout)
-                resolve(false)
-            }
-            const timeout = setTimeout(() => {
-                signal.removeEventListener('abort', onAbort)
-                resolve(true)
-            }, delayMs)
+                  signal.addEventListener('abort', onAbort, { once: true })
+              })
 
-            signal.addEventListener('abort', onAbort, { once: true })
-        })
+        if (!waited || signal?.aborted) return false
+        // 遵守 quietHours 静默时段，避免在夜间静默期内持续上报心跳
+        await waitForQuietHours()
+        return !signal?.aborted
     }
 }

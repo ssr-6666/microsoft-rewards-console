@@ -144,8 +144,8 @@ export class PunchCards extends BaseActivity {
         )
         const ordered = [...children].sort(
             (left, right) =>
-                (apiChildById.get(left.offerId)?.priority ?? Number.MAX_SAFE_INTEGER) -
-                (apiChildById.get(right.offerId)?.priority ?? Number.MAX_SAFE_INTEGER)
+                (apiChildById.get(left.offerId)?.priority ?? left.priority ?? Number.MAX_SAFE_INTEGER) -
+                (apiChildById.get(right.offerId)?.priority ?? right.priority ?? Number.MAX_SAFE_INTEGER)
         )
 
         this.bot.logger.info(
@@ -171,13 +171,14 @@ export class PunchCards extends BaseActivity {
                 continue
             }
 
-            if (this.isSearchQuotaChild(child.offerId, apiChild)) {
+            if (this.isSearchQuotaChild(child, apiChild)) {
                 remaining += 1
                 this.bot.logger.info(this.bot.isMobile, 'PUNCHCARD', `跳过 ${child.offerId}：多天搜索任务`)
                 continue
             }
 
-            if (this.isClaimChild(child.offerId, apiChild)) {
+            let succeeded: boolean
+            if (this.isClaimChild(child, apiChild)) {
                 if (!this.bot.config.autoClaimPunchcardRewards) {
                     remaining += 1
                     this.bot.logger.info(
@@ -187,20 +188,24 @@ export class PunchCards extends BaseActivity {
                     )
                     continue
                 }
-                await this.bot.activities.doClaimReward(child, parentId)
+                succeeded = await this.bot.activities.doClaimReward(child, parentId)
             } else {
-                await this.reportQuestChild(child, parentId)
+                succeeded = await this.reportQuestChild(child, parentId)
             }
 
-            reported += 1
+            if (succeeded) {
+                reported += 1
+            } else {
+                remaining += 1
+            }
             await this.bot.utils.wait(this.bot.utils.randomDelay(5000, 15000))
         }
 
-        const gained = this.bot.userData.currentPoints - startBalance
+        const gained = Math.max(0, this.bot.userData.currentPoints - startBalance)
         this.bot.logger.info(
             this.bot.isMobile,
             'PUNCHCARD',
-            `任务 "${title}" ${remaining === 0 ? 'COMPLETE' : 'in progress'} | reported=${reported}` +
+            `任务 "${title}" ${remaining === 0 && reported > 0 ? 'COMPLETE' : 'in progress'} | reported=${reported}` +
                 `${remaining ? ` | remaining=${remaining}` : ''} | pointsGained=${gained}` +
                 ` | currentBalance=${this.bot.userData.currentPoints}` +
                 `${parent.pointProgressMax > 0 ? ` | targetPoints=${parent.pointProgressMax}` : ''}`,
@@ -233,7 +238,11 @@ export class PunchCards extends BaseActivity {
         }
     }
 
-    private async reportQuestChild(child: QuestChild, parentId: string): Promise<void> {
+    private async reportQuestChild(
+        child: QuestChild,
+        parentId: string,
+        allowSessionRepair = true
+    ): Promise<boolean> {
         const actionId = this.bot.nextActions.reportActivity
         if (!actionId) {
             this.bot.logger.warn(
@@ -241,17 +250,17 @@ export class PunchCards extends BaseActivity {
                 'PUNCHCARD',
                 `跳过 ${child.offerId}：未发现 "reportActivity"`
             )
-            return
+            return false
         }
         if (!child.hash) {
             this.bot.logger.warn(this.bot.isMobile, 'PUNCHCARD', `跳过 ${child.offerId}：没有有效的 hash`)
-            return
+            return false
         }
 
         const oldBalance = this.bot.userData.currentPoints
         try {
             const questUrl = URLs.rewards.quest(parentId)
-            const { status, acknowledged } = await this.bot.browser.func.reportServerAction(
+            const { status, acknowledged, availablePoints } = await this.bot.browser.func.reportServerAction(
                 actionId,
                 [
                     child.hash,
@@ -269,10 +278,20 @@ export class PunchCards extends BaseActivity {
                 }
             )
 
-            const newBalance = await this.bot.browser.func.getCurrentPoints()
-            const gained = newBalance - oldBalance
-            if (gained > 0) {
+            if (!acknowledged && allowSessionRepair) {
+                const refreshed = await this.bot.refreshCurrentRewardsContext(`punchcard-child:${child.offerId}`)
+                if (refreshed) {
+                    return await this.reportQuestChild(child, parentId, false)
+                }
+            }
+
+            const newBalance = availablePoints ?? (await this.bot.browser.func.getCurrentPoints())
+            const rawDelta = newBalance - oldBalance
+            const gained = Math.max(0, rawDelta)
+            if (Number.isFinite(newBalance)) {
                 this.bot.userData.currentPoints = newBalance
+            }
+            if (gained > 0) {
                 this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gained
             }
 
@@ -283,7 +302,14 @@ export class PunchCards extends BaseActivity {
                     ` | pointsGained=${gained} | currentBalance=${newBalance}`,
                 gained > 0 || acknowledged ? 'green' : undefined
             )
+            return Boolean(acknowledged || gained > 0)
         } catch (error) {
+            if (allowSessionRepair) {
+                const refreshed = await this.bot.refreshCurrentRewardsContext(`punchcard-child:${child.offerId}`)
+                if (refreshed) {
+                    return await this.reportQuestChild(child, parentId, false)
+                }
+            }
             this.bot.logger.error(
                 this.bot.isMobile,
                 'PUNCHCARD',
@@ -291,22 +317,29 @@ export class PunchCards extends BaseActivity {
                     error instanceof Error ? error.message : String(error)
                 }`
             )
+            return false
         }
     }
 
-    private isSearchQuotaChild(offerId: string, promotion?: BasePromotion): boolean {
+    private isSearchQuotaChild(child: QuestChild, promotion?: BasePromotion): boolean {
         if (promotion) {
             const type = (promotion.promotionType ?? '').toLowerCase()
             const attributeType = String(this.getAttribute(promotion, 'type') ?? '').toLowerCase()
             const progressMax = Number(promotion.activityProgressMax ?? 0)
             if (type === 'search' || attributeType === 'search' || progressMax > 1) return true
         }
-        return /search/i.test(offerId) && /(day|streak|\dx)/i.test(offerId)
+        const childType = (child.promotionType ?? '').toLowerCase()
+        if (childType.includes('search') || (child.activityProgressMax ?? 0) > 1) return true
+        return /search/i.test(child.offerId) && /(day|streak|\dx)/i.test(child.offerId)
     }
 
-    private isClaimChild(offerId: string, promotion?: BasePromotion): boolean {
-        if (/\/redeem\//.test((promotion?.destinationUrl ?? '').toLowerCase())) return true
-        return /(redeem|claim|(?<!url)reward)/i.test(offerId)
+    private isClaimChild(child: QuestChild, promotion?: BasePromotion): boolean {
+        const dest = (promotion?.destinationUrl ?? child.destinationUrl ?? '').toLowerCase()
+        if (/\/redeem(?:\/|\?|$)/.test(dest) || /redeem\.microsoft\.com/.test(dest)) return true
+        if (/(redeem|claim|(?<!url)reward)/i.test(child.offerId)) return true
+        const titleText = child.title ?? ''
+        if (/(?:redeem\s+now|claim\s+(?:your\s+)?reward|立即兑换|兑换奖励|领取奖励)/i.test(titleText)) return true
+        return false
     }
 
     private getAttribute(promotion: BasePromotion, key: string): unknown {

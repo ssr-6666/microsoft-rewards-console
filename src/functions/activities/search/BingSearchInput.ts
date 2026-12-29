@@ -70,12 +70,15 @@ async function waitForSearchNavigation(
     return isSearchNavigated(page.url(), previousUrl, expectedQuery)
 }
 
+const ALLOWED_BING_SEARCH_HOSTS = new Set(['bing.com', 'www.bing.com', 'cn.bing.com', 'm.bing.com'])
+
 function buildFallbackSearchUrl(currentUrl: string, query: string): string {
     const cvid = randomBytes(16).toString('hex').toUpperCase()
     const base = URLs.bing.search(query, cvid)
     try {
         const cur = new URL(currentUrl)
-        if (cur.hostname.toLowerCase().endsWith('.bing.com')) {
+        const host = cur.hostname.toLowerCase()
+        if (ALLOWED_BING_SEARCH_HOSTS.has(host)) {
             const target = new URL(base)
             target.protocol = cur.protocol
             target.hostname = cur.hostname

@@ -412,8 +412,14 @@ export class VisualSearch extends BaseActivity {
         const candidateSeeds = await this.browserFlow.getSeedUrls()
 
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            if (this.bot.mainDesktopPage?.isClosed()) {
+                this.bot.logger.warn(this.bot.isMobile, 'VISUAL-SEARCH', '桌面浏览器页面已关闭，中止视觉搜索')
+                break
+            }
+
             const visual = await this.acquireFreshVisualSearch(seenBcids, candidateSeeds, attempt)
             if (!visual) {
+                if (this.bot.mainDesktopPage?.isClosed()) break
                 await this.bot.utils.wait(this.bot.utils.randomDelay(3000, 6000))
                 continue
             }
@@ -423,7 +429,7 @@ export class VisualSearch extends BaseActivity {
             if (res.balance != null) this.bot.userData.currentPoints = res.balance
 
             const gained = res.gained ?? 0
-            if (gained >= 5) {
+            if (gained > 0) {
                 this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gained
                 this.bot.logger.info(
                     this.bot.isMobile,
@@ -438,7 +444,7 @@ export class VisualSearch extends BaseActivity {
                 this.bot.logger.info(
                     this.bot.isMobile,
                     'VISUAL-SEARCH',
-                    `每日视觉搜索已记录 | pointsGained=0（连击在里程碑时发放积分） | query="${visual.query}"`,
+                    `每日视觉搜索已记录 | pointsGained=0 （连击在里程碑时发放积分） | query="${visual.query}"`,
                     'green'
                 )
                 return 0

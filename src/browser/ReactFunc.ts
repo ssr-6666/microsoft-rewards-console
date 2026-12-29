@@ -25,6 +25,11 @@ export interface QuestChild {
     isLocked: boolean
     isDisabled: boolean
     reportable: boolean
+    title?: string | null
+    destinationUrl?: string | null
+    promotionType?: string | null
+    activityProgressMax?: number | null
+    priority?: number | null
 }
 
 export interface ParentQuest {
@@ -677,6 +682,27 @@ export default class ReactFunc {
             const isLocked = (obj.isLocked as boolean | undefined) === true
             const isDisabled = (obj.isDisabled as boolean | undefined) === true
 
+            const destinationUrl =
+                (typeof obj.destinationUrl === 'string' && obj.destinationUrl) ||
+                (typeof obj.destination === 'string' && obj.destination) ||
+                (typeof obj.linkUrl === 'string' && obj.linkUrl) ||
+                (typeof obj.ctaUrl === 'string' && obj.ctaUrl) ||
+                null
+            const promotionType =
+                (typeof obj.promotionType === 'string' && obj.promotionType) ||
+                (typeof obj.promotionSubtype === 'string' && obj.promotionSubtype) ||
+                (typeof obj.type === 'string' && obj.type) ||
+                null
+            const rawProgressMax = Number(obj.activityProgressMax ?? obj.progressMax)
+            const activityProgressMax = Number.isFinite(rawProgressMax) && rawProgressMax > 0 ? rawProgressMax : null
+            const rawPriority = Number(obj.priority)
+            const priority = Number.isFinite(rawPriority) ? rawPriority : null
+            const title =
+                (typeof obj.title === 'string' && obj.title) ||
+                (typeof obj.linkText === 'string' && obj.linkText) ||
+                (typeof obj.ctaText === 'string' && obj.ctaText) ||
+                null
+
             const reportable = !!hash && !isCompleted && !isLocked && !isDisabled
 
             out.push({
@@ -686,7 +712,12 @@ export default class ReactFunc {
                 isCompleted,
                 isLocked,
                 isDisabled,
-                reportable
+                reportable,
+                title,
+                destinationUrl,
+                promotionType,
+                activityProgressMax,
+                priority
             })
         }
 
@@ -728,7 +759,10 @@ export default class ReactFunc {
                     region.match(/"title":"((?:[^"\\]|\\.)*)"/)?.[1] ??
                     ''
 
-                const pointsMatch = region.match(/\["\+","([\d,]+)"\]/)
+                const pointsMatch =
+                    region.match(/\["\+","([\d,]+)"\]/) ??
+                    region.match(/"pointProgressMax"\s*:\s*(\d+)/) ??
+                    region.match(/"points"\s*:\s*(\d+)/)
                 const points = pointsMatch ? Number(pointsMatch[1]!.replace(/,/g, '')) : 0
                 const taskM = region.match(/(\d+)\s*\/\s*(\d+)\s*(?:tasks?|[个個]任[务務]|[项項]任[务務])/i)
                 const complete = !!taskM && Number(taskM[1]) >= Number(taskM[2]!) && Number(taskM[2]) > 0

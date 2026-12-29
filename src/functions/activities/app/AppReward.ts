@@ -74,7 +74,11 @@ export class AppReward extends BaseActivity {
             )
 
             const newBalance = Number(response?.data?.response?.balance ?? this.oldBalance)
-            this.gainedPoints = newBalance - this.oldBalance
+            const rawDelta = newBalance - this.oldBalance
+            this.gainedPoints = Math.max(0, rawDelta)
+            if (Number.isFinite(newBalance)) {
+                this.bot.userData.currentPoints = newBalance
+            }
 
             this.bot.logger.debug(
                 this.bot.isMobile,
@@ -83,7 +87,6 @@ export class AppReward extends BaseActivity {
             )
 
             if (this.gainedPoints > 0) {
-                this.bot.userData.currentPoints = newBalance
                 this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + this.gainedPoints
 
                 this.bot.logger.info(

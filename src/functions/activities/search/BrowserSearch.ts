@@ -38,6 +38,9 @@ interface SessionStats {
     performed: number
     stagnant: number
     stoppedByCooldown: boolean
+    stoppedByChallenge: boolean
+    abortedByError: boolean
+    abortedBySignal: boolean
 }
 
 interface SearchPageDiagnostic {
@@ -59,15 +62,42 @@ interface SearchPageDiagnostic {
 export class Search extends BaseActivity {
     private searchCount = 0
 
-    public async doSearch(page: Page, isMobile: boolean): Promise<number> {
+    private async waitInterruptible(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+        if (signal?.aborted) return false
+        if (!signal) {
+            await this.bot.utils.wait(delayMs)
+            return true
+        }
+        return await new Promise<boolean>(resolve => {
+            const onAbort = () => {
+                clearTimeout(timer)
+                resolve(false)
+            }
+            const timer = setTimeout(() => {
+                signal.removeEventListener('abort', onAbort)
+                resolve(true)
+            }, Math.max(0, delayMs))
+            signal.addEventListener('abort', onAbort, { once: true })
+        })
+    }
+
+    public async doSearch(page: Page, isMobile: boolean, signal?: AbortSignal): Promise<number> {
         const startBalance = Number(this.bot.userData.currentPoints ?? 0)
         this.bot.logger.info(isMobile, 'SEARCH-BING', `开始必应搜索 | 当前余额=${startBalance}`)
 
         const tracker = new PointsTracker(this.bot, isMobile)
         try {
-            const stats = await this.runSearchSession(page, isMobile, tracker)
+            const stats = await this.runSearchSession(page, isMobile, tracker, signal)
 
-            if (stats.performed >= tracker.maxSearches && !tracker.done()) {
+            if (stats.stoppedByChallenge) {
+                this.bot.searchIncompleteForCurrentAccount = true
+                this.bot.logger.warn(
+                    isMobile,
+                    tracker.context,
+                    `检测到人机验证或异常流量拦截页，已提前中止本轮搜索 | ${tracker.progress()}`
+                )
+            } else if (stats.performed >= tracker.maxSearches && !tracker.done()) {
+                this.bot.searchIncompleteForCurrentAccount = true
                 this.bot.logger.warn(
                     isMobile,
                     tracker.context,
@@ -78,11 +108,17 @@ export class Search extends BaseActivity {
                 !tracker.done() &&
                 (stats.stagnant >= tracker.stagnantLimit || stats.stoppedByCooldown)
             ) {
+                this.bot.searchIncompleteForCurrentAccount = true
                 this.bot.logger.warn(
                     isMobile,
                     tracker.context,
                     `本轮搜索未获得积分（${tracker.progress()}，执行=${stats.performed}次），大概率处于微软深度搜索冷却或隐性限流；建议间隔 4~6 小时后再单跑补刷`
                 )
+            } else if (
+                !tracker.done() &&
+                (stats.stoppedByCooldown || stats.abortedByError || stats.stagnant >= tracker.stagnantLimit)
+            ) {
+                this.bot.searchIncompleteForCurrentAccount = true
             }
 
             this.bot.logger.info(
@@ -92,15 +128,17 @@ export class Search extends BaseActivity {
             )
             return stats.totalGained
         } finally {
-            await page.goto(URLs.bing.origin).catch(() => {})
+            if (!page.isClosed()) {
+                await page.goto(URLs.bing.origin).catch(() => {})
+            }
         }
     }
 
-    public async doBonusSearches(page: Page): Promise<number> {
+    public async doBonusSearches(page: Page, signal?: AbortSignal): Promise<number> {
         const isMobile = this.bot.isMobile
         const tracker = new BonusTracker(this.bot, isMobile)
 
-        const stats = await this.runSearchSession(page, isMobile, tracker)
+        const stats = await this.runSearchSession(page, isMobile, tracker, signal)
 
         if (!tracker.started) return 0
 
@@ -109,25 +147,51 @@ export class Search extends BaseActivity {
             ? 'offer complete'
             : tracker.offerLost
               ? 'offer no longer present'
-              : stats.performed >= tracker.maxSearches
-                ? 'reached maxBonusSearches'
-                : stats.stagnant >= tracker.stagnantLimit
-                  ? `${tracker.stagnantLimit} idle searches`
-                  : 'query pool exhausted'
+              : stats.abortedBySignal
+                ? 'aborted by peer failure'
+                : stats.stoppedByChallenge
+                  ? 'challenge detected'
+                  : stats.stoppedByCooldown
+                    ? 'stopped by search cooldown'
+                    : stats.abortedByError
+                      ? 'search session error'
+                      : stats.performed >= tracker.maxSearches
+                        ? 'reached maxBonusSearches'
+                        : stats.stagnant >= tracker.stagnantLimit
+                          ? `${tracker.stagnantLimit} idle searches`
+                          : 'query pool exhausted'
 
         this.bot.logger.info(
             isMobile,
             tracker.context,
-            `奖励搜索${done ? '完成' : '中止'}（${reason}）| 获得积分=${stats.totalGained} | 当前余额=${this.bot.userData.currentPoints} | ${tracker.progress()} | 搜索次数=${stats.performed}`,
+            `奖励搜索${done ? '完成' : '中止'}（${reason}） | 获得积分=${stats.totalGained} | 当前余额=${this.bot.userData.currentPoints} | ${tracker.progress()} | 搜索次数=${stats.performed}`,
             done || stats.totalGained > 0 ? 'green' : undefined
         )
         return stats.totalGained
     }
 
-    private async runSearchSession(page: Page, isMobile: boolean, tracker: SearchTracker): Promise<SessionStats> {
-        const stats: SessionStats = { totalGained: 0, performed: 0, stagnant: 0, stoppedByCooldown: false }
+    private async runSearchSession(
+        page: Page,
+        isMobile: boolean,
+        tracker: SearchTracker,
+        signal?: AbortSignal
+    ): Promise<SessionStats> {
+        const stats: SessionStats = {
+            totalGained: 0,
+            performed: 0,
+            stagnant: 0,
+            stoppedByCooldown: false,
+            stoppedByChallenge: false,
+            abortedByError: false,
+            abortedBySignal: false
+        }
 
         try {
+            if (signal?.aborted) {
+                stats.abortedBySignal = true
+                return stats
+            }
+
             const ready = await tracker.prepare()
             if (!ready) return stats
 
@@ -155,6 +219,11 @@ export class Search extends BaseActivity {
             let diagnosticSnapshotCaptured = false
 
             while (!tracker.done() && stats.performed < tracker.maxSearches && stats.stagnant < tracker.stagnantLimit) {
+                if (signal?.aborted) {
+                    stats.abortedBySignal = true
+                    break
+                }
+
                 const query = await queryQueue.next()
                 if (!query) {
                     this.bot.logger.warn(isMobile, tracker.context, '查询队列已耗尽，停止')
@@ -162,7 +231,11 @@ export class Search extends BaseActivity {
                 }
 
                 await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-SEED', true)
-                const submitMethod = await this.bingSearch(page, query, isMobile)
+                const submitMethod = await this.bingSearch(page, query, isMobile, signal)
+                if (signal?.aborted) {
+                    stats.abortedBySignal = true
+                    break
+                }
                 stats.performed++
 
                 await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-CAPTURE')
@@ -276,6 +349,16 @@ export class Search extends BaseActivity {
                             ).catch(() => {})
                         }
 
+                        if (diag.challenge) {
+                            stats.stoppedByChallenge = true
+                            this.bot.logger.warn(
+                                isMobile,
+                                'SEARCH-DIAG',
+                                '检测到必应人机验证或异常流量拦截页，立即停止本轮搜索避免触发更严格风控'
+                            )
+                            break
+                        }
+
                         const isLikelyCooldown = !hasAbnormalPage && !needsReauth
                         if (isLikelyCooldown) {
                             if (cooldownBackoffCount < MAX_COOLDOWN_BACKOFFS) {
@@ -321,7 +404,11 @@ export class Search extends BaseActivity {
                                 }
 
                                 if (remainingWaitMs > 0) {
-                                    await this.bot.utils.wait(remainingWaitMs)
+                                    const completed = await this.waitInterruptible(remainingWaitMs, signal)
+                                    if (!completed) {
+                                        stats.abortedBySignal = true
+                                        break
+                                    }
                                 }
 
                                 if (typeof page.isClosed === 'function' && page.isClosed()) {
@@ -354,6 +441,7 @@ export class Search extends BaseActivity {
 
             return stats
         } catch (error) {
+            stats.abortedByError = true
             this.bot.logger.error(
                 isMobile,
                 tracker.context,
@@ -479,7 +567,12 @@ export class Search extends BaseActivity {
         }
     }
 
-    private async bingSearch(page: Page, query: string, isMobile: boolean): Promise<BingSubmitMethod> {
+    private async bingSearch(
+        page: Page,
+        query: string,
+        isMobile: boolean,
+        signal?: AbortSignal
+    ): Promise<BingSubmitMethod> {
         this.searchCount++
 
         if (this.searchCount % REFRESH_EVERY === 0) {
@@ -489,28 +582,43 @@ export class Search extends BaseActivity {
         }
 
         for (let attempt = 1; attempt <= MAX_QUERY_ATTEMPTS; attempt++) {
+            if (signal?.aborted) return 'enter'
             try {
+                if (attempt > 1) {
+                    const hasBox = await page
+                        .locator('#sb_form_q')
+                        .first()
+                        .isVisible()
+                        .catch(() => false)
+                    if (!hasBox) {
+                        await page.goto(URLs.bing.origin)
+                        await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
+                        await this.bot.browser.utils.tryDismissAllMessages(page)
+                    }
+                }
+
                 await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'auto' }))
                 await page.keyboard.press('Home')
-                await this.bot.utils.wait(1000)
+                if (!(await this.waitInterruptible(1000, signal))) return 'enter'
 
                 const submitMethod = await submitBingSearchQuery(page, query, this.bot, isMobile, 'SEARCH-BING')
-                await this.bot.utils.wait(3000)
+                if (!(await this.waitInterruptible(3000, signal))) return submitMethod
 
                 if (this.bot.config.searchSettings.scrollRandomResults) {
-                    await this.bot.utils.wait(2000)
+                    if (!(await this.waitInterruptible(2000, signal))) return submitMethod
                     await this.randomScroll(page, isMobile)
                 }
                 if (this.bot.config.searchSettings.clickRandomResults) {
-                    await this.bot.utils.wait(2000)
-                    await this.clickRandomLink(page, isMobile)
+                    if (!(await this.waitInterruptible(2000, signal))) return submitMethod
+                    await this.clickRandomLink(page, isMobile, signal)
                 }
 
-                await this.bot.utils.wait(
+                await this.waitInterruptible(
                     this.bot.utils.randomDelay(
                         this.bot.config.searchSettings.searchDelay.min,
                         this.bot.config.searchSettings.searchDelay.max
-                    )
+                    ),
+                    signal
                 )
 
                 return submitMethod
@@ -522,7 +630,7 @@ export class Search extends BaseActivity {
                     `搜索尝试 ${attempt}/${MAX_QUERY_ATTEMPTS} 失败 | 查询="${query}" | ${error instanceof Error ? error.message : String(error)}`
                 )
                 if (attempt === MAX_QUERY_ATTEMPTS) throw error
-                await this.bot.utils.wait(2000)
+                if (!(await this.waitInterruptible(2000, signal))) return 'fallback-url'
             }
         }
 
@@ -536,6 +644,7 @@ export class Search extends BaseActivity {
                 window.scrollTo({ left: 0, top: Math.floor(Math.random() * maxScroll), behavior: 'auto' })
             })
         } catch (error) {
+            if (isBrowserClosedError(error)) throw error
             this.bot.logger.error(
                 isMobile,
                 'SEARCH-RANDOM-SCROLL',
@@ -544,7 +653,7 @@ export class Search extends BaseActivity {
         }
     }
 
-    private async clickRandomLink(page: Page, isMobile: boolean) {
+    private async clickRandomLink(page: Page, isMobile: boolean, signal?: AbortSignal) {
         try {
             const firstResult = page.locator(RESULT_LINK).first()
             const hasVisibleResult = await firstResult
@@ -565,15 +674,42 @@ export class Search extends BaseActivity {
             const clicked = await this.bot.browser.utils.ghostClick(page, RESULT_LINK)
             if (!clicked) return
 
-            await this.bot.utils.wait(this.bot.config.searchSettings.searchResultVisitTime)
+            const visitTimeMs = this.bot.utils.stringToNumber(this.bot.config.searchSettings.searchResultVisitTime)
+            if (!(await this.waitInterruptible(visitTimeMs, signal))) return
 
             if (isMobile) {
                 await page.goto(searchPageUrl)
             } else {
                 const newTab = await this.bot.browser.utils.getLatestTab(page)
                 await this.bot.browser.utils.closeTabs(newTab)
+
+                // 防止结果链接在当前标签页同页跳转外站导致下一轮搜索超时找不到 #sb_form_q
+                const stillOnBingSearch = (() => {
+                    try {
+                        const cur = new URL(page.url())
+                        const host = cur.hostname.toLowerCase()
+                        return (
+                            (host === 'bing.com' || host.endsWith('.bing.com')) &&
+                            cur.pathname.toLowerCase().startsWith('/search')
+                        )
+                    } catch {
+                        return false
+                    }
+                })()
+
+                if (!stillOnBingSearch) {
+                    this.bot.logger.debug(
+                        isMobile,
+                        'SEARCH-RANDOM-CLICK',
+                        '桌面端随机点击触发了同页跳转，正在返回必应搜索页'
+                    )
+                    await page.goto(searchPageUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(async () => {
+                        await page.goto(URLs.bing.origin, { waitUntil: 'domcontentloaded', timeout: 15000 })
+                    })
+                }
             }
         } catch (error) {
+            if (isBrowserClosedError(error)) throw error
             this.bot.logger.error(
                 isMobile,
                 'SEARCH-RANDOM-CLICK',

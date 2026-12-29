@@ -29,4 +29,5 @@ If Not fso.FileExists(guardScript) Then
 End If
 
 shell.CurrentDirectory = projectRoot
-shell.Run nodeExe & " """ & guardScript & """", 0, True
+exitCode = shell.Run(nodeExe & " """ & guardScript & """", 0, True)
+WScript.Quit exitCode

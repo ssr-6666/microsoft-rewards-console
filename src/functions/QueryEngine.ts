@@ -38,6 +38,7 @@ interface QueryManagerOptions {
     sourceOrder?: QueryEngineEntry[]
     langCode?: string
     geoLocale?: string
+    includeAllFallback?: boolean
 }
 
 interface RssEntry {
@@ -75,24 +76,25 @@ export function normalizeQueryKey(query: string): string {
 export class QueryCore {
     constructor(private bot: MicrosoftRewardsBot) {}
 
-    // 兜底模式：主源（sourceOrder[0]）原始词累计达 FALLBACK_THRESHOLD 即停，
-    // 不再请求后续源；不足则向后逐源补充，兜底源只取 FALLBACK_LOCAL_SAMPLE 个（随机抽样）。
-    private static readonly FALLBACK_THRESHOLD = 20
-    private static readonly FALLBACK_LOCAL_SAMPLE = 50
+    // 兜底模式：主源（sourceOrder[0]）去重后词数累计达 FALLBACK_THRESHOLD 即停，
+    // 不再请求后续源；不足或处于词池补充模式（includeAllFallback=true）时向后逐源补充（含 local 词库）。
+    private static readonly FALLBACK_THRESHOLD = 60
+    private static readonly FALLBACK_LOCAL_SAMPLE = 120
 
     async queryManager(options: QueryManagerOptions = {}): Promise<string[]> {
         const {
             shuffle = false,
             sourceOrder = ['google', 'wikipedia', 'wikirandom', 'hackernews', 'reddit', 'local'],
             langCode = 'en',
-            geoLocale = 'US'
+            geoLocale = 'US',
+            includeAllFallback = false
         } = options
 
         try {
             this.bot.logger.debug(
                 this.bot.isMobile,
                 'QUERY-MANAGER',
-                `构建主题词池 | 源=${sourceOrder.join(',')} | shuffle=${shuffle} | lang=${langCode} | geo=${geoLocale}`
+                `构建主题词池 | 源=${sourceOrder.join(',')} | shuffle=${shuffle} | lang=${langCode} | geo=${geoLocale} | includeAllFallback=${includeAllFallback}`
             )
 
             const sourceHandlers: Record<QueryEngine, () => Promise<string[]> | string[]> = {
@@ -111,16 +113,16 @@ export class QueryCore {
 
             const primarySource = coreSources[0]
             const threshold = QueryCore.FALLBACK_THRESHOLD
-            const collectedCount = () => topicLists.flat().length
+            const uniqueCollectedCount = () => this.normalizeAndDedupe(topicLists.flat()).length
 
             const topicLists: string[][] = []
             for (const source of coreSources) {
-                // 已累计达标就停，不再请求后续源（主源或前序兜底源已够用）
-                if (collectedCount() >= threshold) {
+                // 非强制补全模式下，去重后词数达阈值即停；强制补全模式下放行所有备用源（含 394 条 local 词库）
+                if (!includeAllFallback && uniqueCollectedCount() >= threshold) {
                     this.bot.logger.debug(
                         this.bot.isMobile,
                         'QUERY-MANAGER',
-                        `兜底命中阈值，停止取后续源 | 已累计=${collectedCount()} | 阈值=${threshold} | 停在源=${source}`
+                        `兜底命中阈值，停止取后续源 | 去重累计=${uniqueCollectedCount()} | 阈值=${threshold} | 停在源=${source}`
                     )
                     break
                 }
@@ -136,14 +138,14 @@ export class QueryCore {
                 )
                 if (!topics.length) continue
 
-                // 主源全量纳入；后续源只随机抽样 FALLBACK_LOCAL_SAMPLE 个补充
-                if (source !== primarySource) {
+                // 主源或强制补全模式全量纳入；常规兜底源随机抽样补充
+                if (source !== primarySource && !includeAllFallback) {
                     const sampled = this.bot.utils.shuffleArray([...topics]).slice(0, QueryCore.FALLBACK_LOCAL_SAMPLE)
                     topicLists.push(sampled)
                     this.bot.logger.debug(
                         this.bot.isMobile,
                         'QUERY-MANAGER',
-                        `兜底补充 | 源=${source} | 原始=${topics.length} | 抽样=${sampled.length} | 累计=${collectedCount()}`
+                        `兜底补充 | 源=${source} | 原始=${topics.length} | 抽样=${sampled.length} | 去重累计=${uniqueCollectedCount()}`
                     )
                 } else {
                     topicLists.push(topics)
@@ -192,17 +194,23 @@ export class QueryCore {
         }
     }
 
-    async getConfiguredSearchTopics(forceRefresh = false): Promise<string[]> {
+    async getConfiguredSearchTopics(forceRefresh = false, includeAllFallback = false): Promise<string[]> {
         const langCode = (this.bot.userData.langCode ?? 'en').toLowerCase()
         const geoLocale = (this.bot.userData.geoLocale ?? 'US').toUpperCase()
         const sourceOrder = this.bot.config.searchSettings.queryEngines
-        const cacheKey = JSON.stringify([langCode, geoLocale, sourceOrder])
+        const cacheKey = JSON.stringify([langCode, geoLocale, sourceOrder, includeAllFallback])
 
         let cache = this.bot.searchTopicsCache
         if (forceRefresh || cache?.key !== cacheKey) {
             cache = {
                 key: cacheKey,
-                topics: this.queryManager({ shuffle: false, langCode, geoLocale, sourceOrder })
+                topics: this.queryManager({
+                    shuffle: false,
+                    langCode,
+                    geoLocale,
+                    sourceOrder,
+                    includeAllFallback
+                })
             }
             this.bot.searchTopicsCache = cache
         }
@@ -333,14 +341,17 @@ export class QueryCore {
                 return []
             }
 
-            const mapped = trendsData.map(q => [q[0], q[9]!.slice(1)])
-
-            if (mapped.length < 90 && geoLocale !== 'US') {
-                return this.getGoogleTrends('US')
-            }
+            const mapped = trendsData
+                .filter(q => Array.isArray(q) && typeof q[0] === 'string')
+                .map(q => [q[0], Array.isArray(q[9]) ? q[9].slice(1) : []] as const)
 
             for (const [topic, related] of mapped) {
                 queryTerms.push({ topic: topic as string, related: related as string[] })
+            }
+
+            if (mapped.length < 90 && geoLocale.toUpperCase() !== 'US') {
+                const usTerms = await this.getGoogleTrends('US')
+                return this.normalizeAndDedupe([...queryTerms.flatMap(x => [x.topic, ...x.related]), ...usTerms])
             }
         } catch (error) {
             this.bot.logger.debug(
@@ -682,6 +693,7 @@ export class QueryCore {
             }
         }
 
+        const succeededFallbacks: string[] = []
         // 如果首选源全部失败，逐个 fallback 直到拿到数据
         if (titles.size === 0 && fallback.length) {
             this.bot.logger.warn(
@@ -699,6 +711,7 @@ export class QueryCore {
                     )
                     if (result.length) {
                         result.forEach(t => titles.add(t))
+                        succeededFallbacks.push(source)
                         this.bot.logger.info(
                             this.bot.isMobile,
                             'SEARCH-CHINA-TRENDS',
@@ -724,10 +737,11 @@ export class QueryCore {
                 `所有 ${allSources.length} 个热搜源均失败，将仅依赖其他查询源`
             )
         } else {
+            const succeededSources = [...picked.filter(s => !failedSources.includes(s)), ...succeededFallbacks]
             this.bot.logger.info(
                 this.bot.isMobile,
                 'SEARCH-CHINA-TRENDS',
-                `中国热搜获取完成 | 最终词数=${titles.size} | 成功源=${picked.filter(s => !failedSources.includes(s)).join(',') || fallback.filter(() => titles.size > 0).join(',')}`,
+                `中国热搜获取完成 | 最终词数=${titles.size} | 成功源=${succeededSources.join(',')}`,
                 'green'
             )
         }
@@ -739,7 +753,7 @@ export class QueryCore {
      * 构造 gmya.net 热搜 API 的请求 URL。
      */
     private buildChinaApiUrl(baseUrl: string, source: string, appkey: string): string {
-        return appkey ? `${baseUrl}${source}?format=json&appkey=${appkey}` : `${baseUrl}${source}`
+        return appkey ? `${baseUrl}${source}?format=json&appkey=${encodeURIComponent(appkey)}` : `${baseUrl}${source}`
     }
 
     /**
@@ -807,6 +821,7 @@ export class QueryCore {
             code === '403' ||
             code === 403 ||
             code === '429' ||
+            code === 429 ||
             msg.includes('请求过于频繁') ||
             msg.includes('appkey')
         )

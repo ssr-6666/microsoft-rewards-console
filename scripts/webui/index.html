@@ -429,7 +429,7 @@
 
       <div class="row" style="margin-top:16px">
         <button class="btn primary" onclick="saveConfig()">保存任务与防冷却设置</button>
-        <button class="btn" onclick="loadOverview()">重新载入</button>
+        <button class="btn" onclick="reloadConfigForm()">重新载入</button>
       </div>
     </div>
   </section>
@@ -547,7 +547,9 @@ let state = {
   seenLogIds: new Set(),
   ipInfo: null,
   editingSlot: null, // null = 新增模式；正整数 = 编辑指定槽位
-  pendingDeleteAccount: null
+  pendingDeleteAccount: null,
+  configDirty: false,
+  guardDirty: false
 };
 
 let pendingSearchSettings = {};
@@ -736,7 +738,7 @@ function renderOverview() {
       } else if (eb && eb.status === 'pending' && eb.waitingForBackground) {
         edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--primary)">等待后台 Edge 浏览启动…</div>';
       } else if (eb && eb.status === 'complete') {
-        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--ok)">Edge 30分钟浏览已完成</div>';
+        edgeHintHtml = '<div style="margin-top:4px;font-size:11px;color:var(--success)">Edge 30分钟浏览已完成</div>';
       } else if (eb && eb.status === 'partial') {
         const rep = eb.reportsTotal ? ` (${eb.reportsCompleted ?? 0}/${eb.reportsTotal})` : '';
         edgeHintHtml = `<div style="margin-top:4px;font-size:11px;color:var(--warn)">${escapeHtml(`Edge 浏览部分完成${rep}`)}</div>`;
@@ -752,7 +754,7 @@ function renderOverview() {
       if (sp && (sp.enabled !== null || sp.remainingDays !== null)) {
         const spState = sp.enabled === true ? '已开启' : sp.enabled === false ? '未开启' : '未知';
         const spDays = sp.remainingDays != null ? ` · 剩 ${sp.remainingDays} 天` : '';
-        const spColor = sp.enabled === true ? 'var(--ok)' : 'var(--muted)';
+        const spColor = sp.enabled === true ? 'var(--success)' : 'var(--muted)';
         streakHintHtml = `<div style="margin-top:2px;font-size:11px;color:${spColor}">${escapeHtml(`连击保护：${spState}${spDays}`)}</div>`;
       }
       const searchHintHtml = (!acc.completedToday && live?.searchIncomplete)
@@ -839,9 +841,9 @@ function renderOverview() {
     }).join('');
   }
 
-  // Tab 3: 任务配置
+  // Tab 3: 任务配置（用户正在编辑时不被 4 秒轮询覆盖）
   const cfg = ov.config;
-  if (cfg) {
+  if (cfg && !state.configDirty) {
     for (const [key] of WORKERS_META) {
       const el = document.getElementById('wk-' + key);
       if (el) el.checked = Boolean(cfg.workers?.[key]);
@@ -850,7 +852,7 @@ function renderOverview() {
     document.getElementById('cfg-edge-browsing').checked = Boolean(cfg.experimental?.edgeBrowsing);
     document.getElementById('cfg-skip-non-point').checked = cfg.skipNonPointTasks !== false;
     document.getElementById('cfg-cluster-search').checked = Boolean(cfg.searchSettings?.clusterSearch);
-    document.getElementById('cfg-skip-today').checked = Boolean(cfg.humanize?.enabled !== false && cfg.humanize?.skipWhenCompletedToday);
+    document.getElementById('cfg-skip-today').checked = Boolean(cfg.humanize?.enabled && cfg.humanize?.skipWhenCompletedToday);
     document.getElementById('cfg-stop-bot').checked = !cfg.contintueOnBotWarning;
     document.getElementById('cfg-debug').checked = Boolean(cfg.debugLogs);
     const sd = cfg.searchSettings?.searchDelay || {};
@@ -863,9 +865,9 @@ function renderOverview() {
     highlightAccountDelayPreset(ad);
   }
 
-  // Tab 4: 护栏与定时任务
+  // Tab 4: 护栏与定时任务（用户正在编辑时不被 4 秒轮询覆盖）
   const g = ov.guard;
-  if (g) {
+  if (g && !state.guardDirty) {
     document.getElementById('guard-country').value = g.expectedCountry || 'CN';
     document.getElementById('guard-delay').value = g.bootDelayMinutes ?? 3;
     document.getElementById('guard-enabled').checked = Boolean(g.enabled);
@@ -1169,6 +1171,7 @@ async function deleteSession(email) {
 }
 
 function applyWorkerPreset(kind) {
+  state.configDirty = true;
   const safeSet = new Set(['doDesktopSearch', 'doDailyCheckIn', 'doDailySet', 'doClaimBonusPoints', 'doReadToEarn']);
   const fullSet = new Set(['doDesktopSearch', 'doMobileSearch', 'doDailyCheckIn', 'doDailySet', 'doClaimBonusPoints', 'doMorePromotions', 'doPunchCards', 'doAppPromotions', 'doReadToEarn', 'doActivateSearchPerk']);
   const set = kind === 'safe' ? safeSet : fullSet;
@@ -1179,6 +1182,7 @@ function applyWorkerPreset(kind) {
 function applyDelayPreset(name) {
   const p = DELAY_PRESETS[name];
   if (!p) return;
+  state.configDirty = true;
   pendingSearchSettings = { ...pendingSearchSettings, ...p };
   document.getElementById('delay-current').textContent = `待保存间隔：${p.searchDelay.min} ~ ${p.searchDelay.max}`;
   toast('已选择搜索间隔预设，点击下方保存生效');
@@ -1187,6 +1191,7 @@ function applyDelayPreset(name) {
 function applyAccountDelayPreset(name) {
   const p = ACCOUNT_DELAY_PRESETS[name];
   if (!p) return;
+  state.configDirty = true;
   pendingAccountDelay = { ...p };
   document.getElementById('acc-delay-current').textContent = `待保存账号间隔：${p.min} ~ ${p.max}`;
   highlightAccountDelayPreset(p);
@@ -1194,8 +1199,17 @@ function applyAccountDelayPreset(name) {
 }
 
 function applyQueryPreset(region) {
+  state.configDirty = true;
   pendingSearchSettings.queryEngines = region === 'cn' ? ['china', 'local'] : ['google', 'wikipedia', 'local'];
   toast(region === 'cn' ? '已切换为国区中文热搜词库，请点保存' : '已切换为美区英文词库，请点保存');
+}
+
+async function reloadConfigForm() {
+  state.configDirty = false;
+  pendingSearchSettings = {};
+  pendingAccountDelay = null;
+  await loadOverview();
+  toast('已重新载入 config.json');
 }
 
 async function saveConfig() {
@@ -1222,6 +1236,7 @@ async function saveConfig() {
     await api('/api/config', { method: 'PATCH', body: patch });
     pendingSearchSettings = {};
     pendingAccountDelay = null;
+    state.configDirty = false;
     toast('config.json 已保存！');
     await loadOverview();
   } catch (err) {
@@ -1244,6 +1259,7 @@ async function saveGuard() {
         notifyOnFinish: document.getElementById('guard-notify-finish').checked
       }
     });
+    state.guardDirty = false;
     if (res.taskSyncError) {
       toast('护栏配置已保存，但计划任务延迟同步失败：' + res.taskSyncError);
     } else if (res.taskSynced) {
@@ -1281,10 +1297,13 @@ async function startBot(bypassGuard = false, slot = null) {
   } catch (err) {
     banner.className = 'alert danger';
     banner.style.display = 'block';
-    banner.innerHTML = `<strong>启动被拦截：</strong>${escapeHtml(err.message)}` +
-      (err.data?.code === 'ALREADY_COMPLETED_TODAY'
-        ? ` <button class="btn sm" style="margin-left:8px" data-action="reset-all-today">清空今日标记</button>`
-        : '');
+    const targetAcc = slot != null ? (state.overview?.accounts || []).find(a => a.slot === slot) : null;
+    const resetActionHtml = err.data?.code === 'ALREADY_COMPLETED_TODAY'
+      ? (targetAcc?.email
+          ? ` <button class="btn sm" style="margin-left:8px" data-action="reset-today" data-email="${escapeHtml(targetAcc.email)}">仅重置该号今日标记</button>`
+          : ` <button class="btn sm" style="margin-left:8px" data-action="reset-all-today">清空全部今日标记</button>`)
+      : '';
+    banner.innerHTML = `<strong>启动被拦截：</strong>${escapeHtml(err.message)}${resetActionHtml}`;
     toast(err.message);
   }
 }
@@ -1371,6 +1390,9 @@ function appendLog(entry) {
   div.className = 'log-line ' + cls;
   div.textContent = entry.raw || entry.message || '';
   box.appendChild(div);
+  while (box.childElementCount > 1500) {
+    box.removeChild(box.firstElementChild);
+  }
   if (document.getElementById('chk-autoscroll').checked) box.scrollTop = box.scrollHeight;
 }
 
@@ -1432,8 +1454,31 @@ function bindActionDelegation() {
   }
 }
 
+function bindFormDirtyTracking() {
+  const tabTasks = document.getElementById('tab-tasks');
+  if (tabTasks) {
+    tabTasks.addEventListener('change', () => { state.configDirty = true; });
+    tabTasks.addEventListener('input', () => { state.configDirty = true; });
+  }
+  const tabGuard = document.getElementById('tab-guard');
+  if (tabGuard) {
+    tabGuard.addEventListener('change', () => { state.guardDirty = true; });
+    tabGuard.addEventListener('input', () => { state.guardDirty = true; });
+  }
+  const proxyUrlInput = document.getElementById('acc-proxy-url');
+  const proxyHttpChk = document.getElementById('acc-proxy-http');
+  if (proxyUrlInput && proxyHttpChk) {
+    proxyUrlInput.addEventListener('input', () => {
+      if (state.editingSlot == null) {
+        proxyHttpChk.checked = proxyUrlInput.value.trim().length > 0;
+      }
+    });
+  }
+}
+
 buildWorkerGrid();
 bindActionDelegation();
+bindFormDirtyTracking();
 loadOverview();
 refreshIp(false);
 connectEvents();

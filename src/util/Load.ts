@@ -52,7 +52,13 @@ function ensureEnvLoaded(): void {
         const key = trimmed.slice(0, eq).trim()
         let value = trimmed.slice(eq + 1).trim()
 
-        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+            value = value
+                .slice(1, -1)
+                .replace(/\\(["\\ntr])/g, (_, ch: string) =>
+                    ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch
+                )
+        } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
             value = value.slice(1, -1)
         }
 
@@ -96,9 +102,11 @@ function envInt(key: string, fallback: number): number {
 }
 
 function buildProxy(index: string): AccountProxy {
+    const url = envStr(`ACCOUNT_${index}_PROXY_URL`) ?? ''
+    // 配置了账号代理时默认让 HTTP 请求同走该代理，避免浏览走代理、领分走本机直连导致同号 IP 分裂
     return {
-        proxyHttp: envBoolWithLegacy(`ACCOUNT_${index}_PROXY_HTTP`, `ACCOUNT_${index}_PROXY_AXIOS`, false),
-        url: envStr(`ACCOUNT_${index}_PROXY_URL`) ?? '',
+        proxyHttp: envBoolWithLegacy(`ACCOUNT_${index}_PROXY_HTTP`, `ACCOUNT_${index}_PROXY_AXIOS`, Boolean(url)),
+        url,
         port: envInt(`ACCOUNT_${index}_PROXY_PORT`, 0),
         username: envStr(`ACCOUNT_${index}_PROXY_USERNAME`) ?? '',
         password: envStr(`ACCOUNT_${index}_PROXY_PASSWORD`) ?? ''

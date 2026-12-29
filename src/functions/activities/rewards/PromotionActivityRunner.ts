@@ -1,5 +1,6 @@
 import { BaseActivity } from '../BaseActivity'
 import type { BasePromotion } from '../../../interface/DashboardData'
+import { isBrowserClosedError } from '../../../util/Utils'
 
 export class PromotionActivityRunner extends BaseActivity {
     public async run(promotions: BasePromotion[]): Promise<void> {
@@ -17,6 +18,7 @@ export class PromotionActivityRunner extends BaseActivity {
                         error instanceof Error ? error.message : String(error)
                     }`
                 )
+                if (isBrowserClosedError(error)) throw error
             }
         }
     }

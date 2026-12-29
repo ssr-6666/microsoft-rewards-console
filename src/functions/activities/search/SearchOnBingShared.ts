@@ -65,6 +65,7 @@ export function findSearchOnBingOffer(dashboard: Dashboard, offerId: string): Ba
     const offers = [
         ...Object.values(dashboard.dailySetPromotions ?? {}).flat(),
         ...(dashboard.morePromotions ?? []),
+        ...(dashboard.morePromotionsWithoutPromotionalItems ?? []),
         ...(dashboard.promotionalItems ?? []),
         ...(dashboard.promotionalItem ? [dashboard.promotionalItem] : [])
     ]
@@ -83,10 +84,13 @@ export async function getSearchOnBingQueries(bot: MicrosoftRewardsBot, promotion
         } else {
             bot.logger.debug(bot.isMobile, 'SEARCH-ON-BING-QUERY', '从远程仓库获取查询词配置')
             activities = (
-                await bot.http.request<ActivityQueries[]>({
-                    method: 'GET',
-                    url: URLs.github.searchOnBingQueries
-                })
+                await bot.http.request<ActivityQueries[]>(
+                    {
+                        method: 'GET',
+                        url: URLs.github.searchOnBingQueries
+                    },
+                    bot.config.proxy.queryEngine
+                )
             ).data
         }
 

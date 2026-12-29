@@ -31,6 +31,7 @@ export class CodeLogin {
                 .catch(() => null)
 
             if (visibleInput) {
+                await visibleInput.click().catch(() => {})
                 await page.keyboard.type(code, { delay: 50 })
                 const stilOnPage = await page
                     .waitForSelector(this.textInputSelector, { state: 'visible', timeout: 750 })
@@ -45,6 +46,7 @@ export class CodeLogin {
 
             const secondairyInput = await page.$(this.secondairyInputSelector)
             if (secondairyInput) {
+                await secondairyInput.click().catch(() => {})
                 await page.keyboard.type(code, { delay: 50 })
 
                 const stilOnPage = await page

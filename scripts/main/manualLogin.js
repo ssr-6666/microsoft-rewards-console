@@ -1,4 +1,4 @@
-/* global window */
+/* global window, document */
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -107,8 +107,33 @@ export function parsePlatforms(value) {
 export function isRewardsPage(rawUrl) {
     try {
         const url = new URL(rawUrl)
-        const pathname = url.pathname.replace(/\/+$/, '') || '/'
-        return url.protocol === 'https:' && url.hostname.toLowerCase() === REWARDS_HOST && !pathname.startsWith('/auth')
+        const pathname = (url.pathname.replace(/\/+$/, '') || '/').toLowerCase()
+        if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== REWARDS_HOST) return false
+        if (pathname.startsWith('/auth') || pathname === '/welcome' || pathname.startsWith('/welcome/')) return false
+        return true
+    } catch {
+        return false
+    }
+}
+
+const AUTH_COOKIE_NAMES = new Set(['_U', 'ANON', 'WLSSC', 'MSPAuth', 'MSPProf', 'RPSSecAuth', 'KievRPSSecAuth'])
+
+async function isAuthenticatedRewardsPage(page) {
+    if (!isRewardsPage(page.url())) return false
+    try {
+        const cookies = await page.context().cookies(['https://rewards.bing.com', 'https://www.bing.com', 'https://login.live.com'])
+        const hasAuthCookie = cookies.some(c => AUTH_COOKIE_NAMES.has(c.name) && Boolean(c.value))
+        const hasDashboardMarker = await page
+            .evaluate(() => {
+                return Boolean(
+                    document.querySelector('section#dailyset') ||
+                        document.querySelector('[data-testid="available-points"]') ||
+                        document.querySelector('#balanceToolTipDiv') ||
+                        document.querySelector('mee-rewards-dashboard')
+                )
+            })
+            .catch(() => false)
+        return hasDashboardMarker || hasAuthCookie
     } catch {
         return false
     }
@@ -228,11 +253,11 @@ async function waitForStableRewardsPage(page, browser) {
     while (browser.isConnected()) {
         if (page.isClosed()) throw new Error('Browser page was closed before login completed')
 
-        if (isRewardsPage(page.url())) {
+        if (await isAuthenticatedRewardsPage(page)) {
             if (stableSince === null) {
                 stableSince = Date.now()
                 lastReportedSecond = 0
-                log('INFO', 'Rewards page detected; verifying it remains open for 5 seconds...')
+                log('INFO', 'Authenticated Rewards page detected; verifying it remains open for 5 seconds...')
             }
 
             const elapsed = Date.now() - stableSince
@@ -317,8 +342,15 @@ async function runPlatform({ account, config, dbPath, platform, fresh }) {
     }
     const globalTimeout = resolveGlobalTimeoutMs(config.globalTimeout)
 
+    const channel = config.browserChannel ?? 'chromium'
+    const useRealEdge = channel === 'msedge' && process.platform !== 'linux'
+    const useRealChrome = channel === 'chrome' && process.platform !== 'linux'
+    const useNativeFingerprint = (useRealEdge || useRealChrome) && !isMobile
+
     const browser = await chromium.launch({
         headless: false,
+        ...(useRealChrome ? { channel: 'chrome' } : {}),
+        ...(useRealEdge ? { channel: 'msedge' } : {}),
         ...(proxy ? { proxy } : {}),
         args: [...BROWSER_ARGS, ...sandboxArgs]
     })
@@ -336,24 +368,35 @@ async function runPlatform({ account, config, dbPath, platform, fresh }) {
     process.once('SIGTERM', onSigTerm)
 
     try {
-        const injected = await newInjectedContext(browser, {
-            fingerprint,
-            newContextOptions: {
+        let context
+        if (useNativeFingerprint) {
+            context = await browser.newContext({
                 permissions: [],
                 ignoreHTTPSErrors: ignoreCertificateErrors,
-                ...(stored.storageState ? { storageState: stored.storageState } : {}),
-                ...(isMobile
-                    ? {
-                          isMobile: true,
-                          hasTouch: true,
-                          deviceScaleFactor: screen.devicePixelRatio,
-                          viewport: { width: screen.width, height: screen.height },
-                          screen: { width: screen.width, height: screen.height }
-                      }
-                    : {})
-            }
-        })
-        const context = injected
+                locale: locale.locale,
+                viewport: { width: 1920, height: 1080 },
+                ...(stored.storageState ? { storageState: stored.storageState } : {})
+            })
+        } else {
+            const injected = await newInjectedContext(browser, {
+                fingerprint,
+                newContextOptions: {
+                    permissions: [],
+                    ignoreHTTPSErrors: ignoreCertificateErrors,
+                    ...(stored.storageState ? { storageState: stored.storageState } : {}),
+                    ...(isMobile
+                        ? {
+                              isMobile: true,
+                              hasTouch: true,
+                              deviceScaleFactor: screen.devicePixelRatio,
+                              viewport: { width: screen.width, height: screen.height },
+                              screen: { width: screen.width, height: screen.height }
+                          }
+                        : {})
+                }
+            })
+            context = injected
+        }
         context.setDefaultTimeout(globalTimeout)
 
         if (proxy) {
@@ -378,7 +421,14 @@ async function runPlatform({ account, config, dbPath, platform, fresh }) {
             throw new Error('Rewards page was detected, but the browser had no cookies to save')
         }
 
-        saveManualSession(dbPath, account.email, platform, storageState, fingerprint, savesFingerprint)
+        saveManualSession(
+            dbPath,
+            account.email,
+            platform,
+            storageState,
+            fingerprint,
+            savesFingerprint && !useNativeFingerprint
+        )
         log(
             'SUCCESS',
             `Saved ${platform} session for ${account.email} | cookies=${storageState.cookies.length} | origins=${storageState.origins.length}`

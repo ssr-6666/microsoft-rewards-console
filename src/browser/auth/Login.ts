@@ -200,7 +200,15 @@ export class Login {
             return 'ACCOUNT_LOCKED'
         }
 
-        if (hostname === 'bing.com' || hostname.endsWith('.bing.com') || hostname === 'account.microsoft.com') {
+        const pathnameLower = url.pathname.toLowerCase()
+        const isAuthTransitionPath =
+            (hostname === 'rewards.bing.com' && pathnameLower.startsWith('/auth')) ||
+            ((hostname === 'bing.com' || hostname.endsWith('.bing.com')) && pathnameLower.startsWith('/fd/auth'))
+
+        if (
+            !isAuthTransitionPath &&
+            (hostname === 'bing.com' || hostname.endsWith('.bing.com') || hostname === 'account.microsoft.com')
+        ) {
             this.bot.logger.debug(this.bot.isMobile, 'DETECT-STATE', '在Bing/奖励/账户页面，假设已登录')
             return 'LOGGED_IN'
         }
@@ -299,8 +307,16 @@ export class Login {
                 foundStates.push('PASSKEY_VIDEO')
             } else {
                 try {
-                    const nextHost = new URL(page.url()).hostname.toLowerCase()
-                    if (nextHost === 'bing.com' || nextHost.endsWith('.bing.com') || nextHost === 'account.microsoft.com') {
+                    const nextUrl = new URL(page.url())
+                    const nextHost = nextUrl.hostname.toLowerCase()
+                    const nextPath = nextUrl.pathname.toLowerCase()
+                    const nextIsAuth =
+                        (nextHost === 'rewards.bing.com' && nextPath.startsWith('/auth')) ||
+                        ((nextHost === 'bing.com' || nextHost.endsWith('.bing.com')) && nextPath.startsWith('/fd/auth'))
+                    if (
+                        !nextIsAuth &&
+                        (nextHost === 'bing.com' || nextHost.endsWith('.bing.com') || nextHost === 'account.microsoft.com')
+                    ) {
                         return 'LOGGED_IN'
                     }
                 } catch {}
@@ -1073,7 +1089,7 @@ export class Login {
         this.bot.logger.info(this.bot.isMobile, 'LOGIN', '登录完成，会话已保存')
     }
 
-    async verifyBingSession(page: Page, account: Account) {
+    async verifyBingSession(page: Page, account: Account): Promise<boolean> {
         const url = URLs.auth.bingSignIn
         const loopMax = 5
 
@@ -1089,8 +1105,11 @@ export class Login {
 
                 const u = new URL(page.url())
                 const hostname = u.hostname.toLowerCase()
+                const pathnameLower = u.pathname.toLowerCase()
                 const atBingPage =
-                    (hostname === 'bing.com' || hostname.endsWith('.bing.com')) && hostname !== 'rewards.bing.com'
+                    (hostname === 'bing.com' || hostname.endsWith('.bing.com')) &&
+                    hostname !== 'rewards.bing.com' &&
+                    !pathnameLower.startsWith('/fd/auth')
                 if (!atBingPage) {
                     const state = await this.detectCurrentState(page)
                     if (state === 'PASSKEY_ERROR') {
@@ -1110,37 +1129,50 @@ export class Login {
                 if (atBingPage) {
                     await this.bot.browser.utils.tryDismissAllMessages(page).catch(() => {})
 
-                    const signedIn = await page
-                        .waitForSelector(this.selectors.bingProfile, { timeout: 3000 })
-                        .then(async () => {
-                            const status = await page
-                                .evaluate(() => {
-                                    const isVisible = (el: Element | null): boolean => {
-                                        if (!el) return false
-                                        const style = window.getComputedStyle(el)
-                                        if (
-                                            style.display === 'none' ||
-                                            style.visibility === 'hidden' ||
-                                            style.opacity === '0'
-                                        ) {
-                                            return false
-                                        }
-                                        const rect = el.getBoundingClientRect()
-                                        return rect.width > 0 || rect.height > 0
-                                    }
-                                    const signInEl = document.querySelector('#id_s')
-                                    return { signInVisible: isVisible(signInEl) }
-                                })
-                                .catch(() => ({ signInVisible: false }))
-                            return !status.signInVisible
+                    const profileState = await page
+                        .evaluate(() => {
+                            const isVisible = (el: Element | null): boolean => {
+                                if (!el) return false
+                                const style = window.getComputedStyle(el)
+                                if (
+                                    style.display === 'none' ||
+                                    style.visibility === 'hidden' ||
+                                    style.opacity === '0'
+                                ) {
+                                    return false
+                                }
+                                const rect = el.getBoundingClientRect()
+                                return rect.width > 0 || rect.height > 0
+                            }
+                            const signInEl = document.querySelector('#id_s')
+                            const profileEl = document.querySelector('#id_n, #mHamburger, [data-testid="mHamburger"]')
+                            return {
+                                signInVisible: isVisible(signInEl),
+                                profilePresent: Boolean(profileEl)
+                            }
                         })
-                        .catch(() => false)
+                        .catch(() => ({ signInVisible: false, profilePresent: false }))
 
-                    this.bot.logger.debug(this.bot.isMobile, 'LOGIN-BING', `找到个人资料元素: ${signedIn}`)
+                    let signedIn = false
+                    if (!profileState.signInVisible) {
+                        const desktopProfileFound = await page
+                            .waitForSelector(this.selectors.bingProfile, { timeout: 2500 })
+                            .then(() => true)
+                            .catch(() => false)
+                        if (desktopProfileFound) {
+                            signedIn = true
+                        } else if (this.bot.isMobile) {
+                            const cookies = await page.context().cookies(URLs.bing.origin).catch(() => [])
+                            const hasAuthCookie = cookies.some(c => c.name === '_U' && Boolean(c.value))
+                            signedIn = hasAuthCookie
+                        }
+                    }
 
-                    if (signedIn || this.bot.isMobile) {
+                    this.bot.logger.debug(this.bot.isMobile, 'LOGIN-BING', `找到个人资料元素/登录态: ${signedIn}`)
+
+                    if (signedIn) {
                         this.bot.logger.info(this.bot.isMobile, 'LOGIN-BING', 'Bing会话验证成功')
-                        return
+                        return true
                     }
                 }
 
@@ -1148,12 +1180,17 @@ export class Login {
             }
 
             this.bot.logger.warn(this.bot.isMobile, 'LOGIN-BING', '无法验证Bing会话，继续执行')
+            return false
         } catch (error) {
-            this.bot.logger.warn(
-                this.bot.isMobile,
-                'LOGIN-BING',
-                `验证错误: ${error instanceof Error ? error.message : String(error)}`
-            )
+            const msg = error instanceof Error ? error.message : String(error)
+            if (
+                /account has been locked|Microsoft login error/i.test(msg) ||
+                /Target page, context or browser has been closed|Browser has been closed/i.test(msg)
+            ) {
+                throw error
+            }
+            this.bot.logger.warn(this.bot.isMobile, 'LOGIN-BING', `验证错误: ${msg}`)
+            return false
         }
     }
 

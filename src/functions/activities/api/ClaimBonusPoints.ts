@@ -1,7 +1,7 @@
 import { BaseActivity } from '../BaseActivity'
 
 export class ClaimBonusPoints extends BaseActivity {
-    public async claimBonusPoints() {
+    public async claimBonusPoints(allowSessionRepair = true): Promise<void> {
         const actionId = this.bot.nextActions.reportClaimAllPoints
         if (!actionId) {
             this.bot.logger.warn(
@@ -21,10 +21,16 @@ export class ClaimBonusPoints extends BaseActivity {
         )
 
         try {
-            const { status, acknowledged } = await this.bot.browser.func.reportServerAction(actionId, [])
+            const { status, acknowledged, availablePoints } = await this.bot.browser.func.reportServerAction(
+                actionId,
+                []
+            )
 
-            const newBalance = await this.bot.browser.func.getCurrentPoints()
-            const gainedPoints = newBalance - oldBalance
+            const newBalance = availablePoints ?? (await this.bot.browser.func.getCurrentPoints())
+            const gainedPoints = Math.max(0, newBalance - oldBalance)
+            if (Number.isFinite(newBalance)) {
+                this.bot.userData.currentPoints = newBalance
+            }
 
             this.bot.logger.debug(
                 this.bot.isMobile,
@@ -34,7 +40,6 @@ export class ClaimBonusPoints extends BaseActivity {
 
             if (acknowledged) {
                 if (gainedPoints > 0) {
-                    this.bot.userData.currentPoints = newBalance
                     this.bot.userData.gainedPoints = (this.bot.userData.gainedPoints ?? 0) + gainedPoints
                 }
 
@@ -54,6 +59,13 @@ export class ClaimBonusPoints extends BaseActivity {
 
             await this.bot.utils.wait(this.bot.utils.randomDelay(5000, 10000))
         } catch (error) {
+            if (allowSessionRepair) {
+                const refreshed = await this.bot.refreshCurrentRewardsContext('claim-bonus-points')
+                if (refreshed) {
+                    await this.claimBonusPoints(false)
+                    return
+                }
+            }
             this.bot.logger.error(
                 this.bot.isMobile,
                 'CLAIM-BONUS-POINTS',

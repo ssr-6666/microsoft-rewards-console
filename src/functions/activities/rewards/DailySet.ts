@@ -6,7 +6,9 @@ export class DailySet extends BaseActivity {
     public async run(data: DashboardData): Promise<void> {
         const today = this.bot.utils.getFormattedDate()
         const pending =
-            data.dashboard.dailySetPromotions[today]?.filter(item => !item.complete && item.pointProgressMax > 0) ?? []
+            data.dashboard.dailySetPromotions[today]?.filter(
+                item => !item.complete && (!this.bot.config.skipNonPointTasks || item.pointProgressMax > 0)
+            ) ?? []
 
         if (!pending.length) {
             this.bot.logger.info(this.bot.isMobile, 'DAILY-SET', '所有"每日任务"项目已完成')
