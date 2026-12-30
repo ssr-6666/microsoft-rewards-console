@@ -16,7 +16,12 @@ import Utils, { isBrowserClosedError } from './util/Utils'
 import { loadAccounts, loadConfig } from './util/Load'
 import { closeSessionStore, loadResolvedRegion, loadSession, saveResolvedRegion } from './util/SessionStore'
 import { checkNodeVersion } from './util/Validator'
-import { fingerprintMatchesLocale, normalizeCountry, resolveAccountLocale } from './util/Locale'
+import {
+    fingerprintMatchesLocale,
+    fingerprintMatchesPlatform,
+    normalizeCountry,
+    resolveAccountLocale
+} from './util/Locale'
 import type { AccountLocale } from './util/Locale'
 import { configureHumanize, shouldSkipRunToday, waitForQuietHours, markRunSucceeded } from './util/Humanize'
 
@@ -194,7 +199,11 @@ export class MicrosoftRewardsBot {
         if (account?.email && account.saveFingerprint?.desktop) {
             try {
                 const session = loadSession(this.config.sessionPath, account.email, false)
-                if (session?.fingerprint && fingerprintMatchesLocale(session.fingerprint, this.accountLocale)) {
+                if (
+                    session?.fingerprint &&
+                    fingerprintMatchesLocale(session.fingerprint, this.accountLocale) &&
+                    fingerprintMatchesPlatform(session.fingerprint, false)
+                ) {
                     this.fingerprintDesktop = session.fingerprint
                     return this.fingerprintDesktop
                 }

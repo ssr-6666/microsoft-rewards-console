@@ -78,7 +78,8 @@ export class Login {
         identityBanner: '[data-testid="identityBanner"]',
         otpCodeEntry: '[data-testid="codeEntry"]',
         backButton: '#back-button',
-        bingProfile: '#id_n',
+        bingProfile:
+            '#id_n, #hb_n, #id_p, #rh_rwm [data-tag="RewardsHeader.Counter"], #id_rc, a#id_l[aria-controls="id_d"]',
         otpInput: 'div[data-testid="codeEntry"]'
     } as const
 
@@ -1096,7 +1097,8 @@ export class Login {
         this.bot.logger.info(this.bot.isMobile, 'LOGIN-BING', '验证Bing会话')
 
         try {
-            await page.goto(url, { waitUntil: 'networkidle', timeout: 10000 }).catch(() => {})
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+            await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {})
 
             for (let i = 0; i < loopMax; i++) {
                 if (page.isClosed()) break
@@ -1144,27 +1146,58 @@ export class Login {
                                 const rect = el.getBoundingClientRect()
                                 return rect.width > 0 || rect.height > 0
                             }
-                            const signInEl = document.querySelector('#id_s')
-                            const profileEl = document.querySelector('#id_n, #mHamburger, [data-testid="mHamburger"]')
+                            const signInEl = document.querySelector('#id_s, a#id_l[href*="/fd/auth/signin"]')
+                            const signInVisible = isVisible(signInEl)
+
+                            const legacyEl = document.querySelector('#id_n, #hb_n')
+                            const hasLegacy = isVisible(legacyEl) && (legacyEl?.textContent ?? '').trim().length > 0
+
+                            const avatarEl = document.querySelector('#id_p')
+                            const hasAvatar = Boolean(
+                                avatarEl &&
+                                    (avatarEl.hasAttribute('src') ||
+                                        avatarEl.hasAttribute('data-src') ||
+                                        isVisible(avatarEl))
+                            )
+
+                            const rewardsCounterEl = document.querySelector(
+                                '#rh_rwm [data-tag="RewardsHeader.Counter"], #rh_rwm .points-container, #id_rc'
+                            )
+                            const hasRewards =
+                                isVisible(rewardsCounterEl) && /\d/.test((rewardsCounterEl?.textContent ?? '').trim())
+
+                            const accountMenuEl = document.querySelector(
+                                'a#id_l[aria-controls="id_d"], button#id_l[aria-controls="id_d"]'
+                            )
+                            const accountHref = (accountMenuEl?.getAttribute('href') ?? '').toLowerCase()
+                            const hasAccountMenu =
+                                Boolean(accountMenuEl) &&
+                                !accountHref.includes('/fd/auth/signin') &&
+                                isVisible(accountMenuEl)
+
                             return {
-                                signInVisible: isVisible(signInEl),
-                                profilePresent: Boolean(profileEl)
+                                signInVisible,
+                                profilePresent: hasLegacy || hasAvatar || hasRewards || hasAccountMenu
                             }
                         })
                         .catch(() => ({ signInVisible: false, profilePresent: false }))
 
                     let signedIn = false
                     if (!profileState.signInVisible) {
-                        const desktopProfileFound = await page
-                            .waitForSelector(this.selectors.bingProfile, { timeout: 2500 })
-                            .then(() => true)
-                            .catch(() => false)
-                        if (desktopProfileFound) {
+                        if (profileState.profilePresent) {
                             signedIn = true
-                        } else if (this.bot.isMobile) {
-                            const cookies = await page.context().cookies(URLs.bing.origin).catch(() => [])
-                            const hasAuthCookie = cookies.some(c => c.name === '_U' && Boolean(c.value))
-                            signedIn = hasAuthCookie
+                        } else {
+                            const profileAppeared = await page
+                                .waitForSelector(this.selectors.bingProfile, { state: 'visible', timeout: 1500 })
+                                .then(() => true)
+                                .catch(() => false)
+                            if (profileAppeared) {
+                                signedIn = true
+                            } else if (this.bot.isMobile || i >= 1) {
+                                const cookies = await page.context().cookies(URLs.bing.origin).catch(() => [])
+                                const hasAuthCookie = cookies.some(c => c.name === '_U' && Boolean(c.value))
+                                signedIn = hasAuthCookie
+                            }
                         }
                     }
 

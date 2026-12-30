@@ -4,7 +4,7 @@ import { BrowserFingerprintWithHeaders, FingerprintGenerator } from 'fingerprint
 
 import type { MicrosoftRewardsBot } from '../index'
 import { loadSession, saveFingerprint } from '../util/SessionStore'
-import { fingerprintMatchesLocale } from '../util/Locale'
+import { fingerprintMatchesLocale, fingerprintMatchesPlatform } from '../util/Locale'
 import { formatBrowserProxyServer } from '../util/Proxy'
 import { UserAgentManager } from './UserAgent'
 import { URLs } from '../constants/urls'
@@ -199,14 +199,20 @@ class Browser {
                 fingerprint = await this.captureNativeFingerprint(context)
             } else {
                 const savedFingerprint = shouldUseFingerprint ? session?.fingerprint : null
-                reuseFingerprint =
-                    savedFingerprint && fingerprintMatchesLocale(savedFingerprint, this.bot.accountLocale)
+                const localeMatches =
+                    Boolean(savedFingerprint) && fingerprintMatchesLocale(savedFingerprint!, this.bot.accountLocale)
+                const platformMatches =
+                    Boolean(savedFingerprint) && fingerprintMatchesPlatform(savedFingerprint!, this.bot.isMobile)
+                reuseFingerprint = localeMatches && platformMatches
 
                 if (savedFingerprint && !reuseFingerprint) {
+                    const reason = !localeMatches
+                        ? `区域与 ${this.bot.accountLocale.locale} 不匹配`
+                        : '平台/UA 特征陈旧或异常（如旧版 Nexus 5 / 桌面版 Edg 混入移动端）'
                     this.bot.logger.info(
                         this.bot.isMobile,
                         'BROWSER-FINGERPRINT',
-                        `已保存的指纹区域与 ${this.bot.accountLocale.locale} 不匹配；正在生成替代指纹`
+                        `已保存的指纹${reason}；正在生成健康的替代指纹（免密 Cookie 将完整保留）`
                     )
                 }
 
@@ -215,7 +221,8 @@ class Browser {
                     : undefined
                 const canReusePreparedDesktop =
                     Boolean(preparedDesktopFingerprint) &&
-                    fingerprintMatchesLocale(preparedDesktopFingerprint!, this.bot.accountLocale)
+                    fingerprintMatchesLocale(preparedDesktopFingerprint!, this.bot.accountLocale) &&
+                    fingerprintMatchesPlatform(preparedDesktopFingerprint!, false)
 
                 fingerprint =
                     (reuseFingerprint && savedFingerprint) ||

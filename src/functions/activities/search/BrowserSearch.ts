@@ -30,6 +30,24 @@ const POST_SUBMIT_DELAY_CREDIT_RATIO = 0.65
 const MIN_REMAINING_DELAY_RATIO = 0.65
 const MIN_REMAINING_DELAY_FLOOR_MS = 10_000
 
+export interface BingPageLoginSignals {
+    signInVisible: boolean
+    hasLegacyProfile: boolean
+    hasAvatar: boolean
+    hasRewardsBalance: boolean
+    hasAccountMenu: boolean
+}
+
+export function evaluateBingSignedInState(signals: BingPageLoginSignals): boolean {
+    if (signals.signInVisible) return false
+    return (
+        signals.hasLegacyProfile ||
+        signals.hasAvatar ||
+        signals.hasRewardsBalance ||
+        signals.hasAccountMenu
+    )
+}
+
 /**
  * 温和搜索节拍计算：
  * 将提交搜索后的等待、滚动与结果页浏览耗时按 65% 折抵到配置的 searchDelay 中，
@@ -147,6 +165,11 @@ export class Search extends BaseActivity {
                 (stats.stoppedByCooldown || stats.abortedByError || stats.stagnant >= tracker.stagnantLimit)
             ) {
                 this.bot.searchIncompleteForCurrentAccount = true
+                this.bot.logger.warn(
+                    isMobile,
+                    tracker.context,
+                    `本轮搜索因冷却或连续未得分提前中止（${tracker.progress()}，已获得=${stats.totalGained}，执行=${stats.performed}次）；建议稍后再单跑补刷`
+                )
             }
 
             this.bot.logger.info(
@@ -519,11 +542,47 @@ export class Search extends BaseActivity {
 
                 const signInEl = document.querySelector('#id_s, a#id_l[href*="/fd/auth/signin"]')
                 const signInVisibleNow = isVisible(signInEl)
+
                 const profileEl = document.querySelector('#id_n, #hb_n')
                 const profileText = (profileEl?.textContent ?? '').trim()
-                const avatarEl = document.querySelector('#id_p[src], #id_p[data-src]')
-                const signedInNow =
-                    !signInVisibleNow && ((isVisible(profileEl) && profileText.length > 0) || Boolean(avatarEl))
+                const hasLegacyProfile = isVisible(profileEl) && profileText.length > 0
+
+                const avatarEl = document.querySelector('#id_p')
+                const hasAvatar = Boolean(
+                    avatarEl &&
+                        (avatarEl.hasAttribute('src') ||
+                            avatarEl.hasAttribute('data-src') ||
+                            isVisible(avatarEl))
+                )
+
+                const rewardsCounterEl = document.querySelector(
+                    '#rh_rwm [data-tag="RewardsHeader.Counter"], #rh_rwm .points-container, #id_rc'
+                )
+                const rewardsCounterText = (rewardsCounterEl?.textContent ?? '').trim()
+                const rewardsWidget = document.querySelector('#rh_rwm[data-content]')
+                let rewardsWidgetSignedIn = false
+                if (rewardsWidget) {
+                    try {
+                        const raw = rewardsWidget.getAttribute('data-content') || ''
+                        if (raw) {
+                            const parsed = JSON.parse(atob(raw)) as { isRewardsUser?: boolean; balance?: unknown }
+                            rewardsWidgetSignedIn =
+                                parsed?.isRewardsUser === true ||
+                                (typeof parsed?.balance === 'number' && Number.isFinite(parsed.balance))
+                        }
+                    } catch {}
+                }
+                const hasRewardsBalance =
+                    (isVisible(rewardsCounterEl) && /\d/.test(rewardsCounterText)) || rewardsWidgetSignedIn
+
+                const accountMenuEl = document.querySelector(
+                    'a#id_l[aria-controls="id_d"], button#id_l[aria-controls="id_d"]'
+                )
+                const accountMenuHref = (accountMenuEl?.getAttribute('href') ?? '').toLowerCase()
+                const hasAccountMenu =
+                    Boolean(accountMenuEl) &&
+                    !accountMenuHref.includes('/fd/auth/signin') &&
+                    isVisible(accountMenuEl)
 
                 const results = document.querySelectorAll('#b_results .b_algo, #b_results li.b_algo').length
                 const bodySample = (document.body?.innerText ?? '').slice(0, 1500)
@@ -533,16 +592,19 @@ export class Search extends BaseActivity {
 
                 return {
                     title: (document.title ?? '').trim().slice(0, 60),
-                    signedIn: signedInNow,
                     signInVisible: signInVisibleNow,
+                    hasLegacyProfile,
+                    hasAvatar,
+                    hasRewardsBalance,
+                    hasAccountMenu,
                     resultCount: results,
                     challengeSample: `${document.title ?? ''} ${bodySample} ${iframeSrcs}`
                 }
             })
 
             title = domInfo.title
-            signedIn = domInfo.signedIn
             signInVisible = domInfo.signInVisible
+            signedIn = evaluateBingSignedInState(domInfo)
             resultCount = domInfo.resultCount
             challenge = CHALLENGE_PATTERN.test(domInfo.challengeSample)
         } catch (error) {

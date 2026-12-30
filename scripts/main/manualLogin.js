@@ -215,14 +215,85 @@ function fingerprintMatchesLocale(fingerprint, locale) {
     }
 }
 
+function fingerprintMatchesPlatform(fingerprint, isMobile) {
+    try {
+        const ua = fingerprint?.fingerprint?.navigator?.userAgent || ''
+        if (!ua) return false
+        const secChMobile = Object.entries(fingerprint.headers || {}).find(
+            ([name]) => name.toLowerCase() === 'sec-ch-ua-mobile'
+        )?.[1]?.trim()
+
+        if (isMobile) {
+            if (!/\bMobile\b/i.test(ua) || !/\bEdgA\/\d+/i.test(ua) || /Nexus 5\b/i.test(ua)) return false
+            const androidMatch = /Android\s+(\d+)/i.exec(ua)
+            if (androidMatch && Number(androidMatch[1]) < 10) return false
+            if (secChMobile === '?0') return false
+            return true
+        }
+
+        if (/\bMobile\b/i.test(ua) || /\bEdgA\/\d+/i.test(ua) || /HeadlessChrome/i.test(ua)) return false
+        if (secChMobile === '?1') return false
+        return true
+    } catch {
+        return false
+    }
+}
+
 function createFingerprint(isMobile, locale) {
     const hostOs = process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : 'windows'
-    return new FingerprintGenerator().getFingerprint({
+    const fp = new FingerprintGenerator().getFingerprint({
         devices: isMobile ? ['mobile'] : ['desktop'],
         operatingSystems: isMobile ? ['android'] : [hostOs],
         browsers: [{ name: 'edge' }],
         locales: locale.acceptedLocales
     })
+
+    if (isMobile && !fingerprintMatchesPlatform(fp, true)) {
+        const existingUa = fp.fingerprint?.navigator?.userAgent || ''
+        const chromeMajor = (/Chrome\/(\d+)/i.exec(existingUa)?.[1]) || '143'
+        const edgeVersion = (/EdgA?\/([\d.]+)/i.exec(existingUa)?.[1]) || `${chromeMajor}.0.0.0`
+        const edgeMajor = edgeVersion.split('.')[0] || chromeMajor
+        const androidVersion = 10 + Math.floor(Math.random() * 6)
+        const normalizedUa = `Mozilla/5.0 (Linux; Android ${androidVersion}; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Mobile Safari/537.36 EdgA/${edgeVersion}`
+
+        fp.fingerprint.navigator.userAgent = normalizedUa
+        fp.fingerprint.navigator.appVersion = normalizedUa.replace(
+            `${fp.fingerprint.navigator.appCodeName || 'Mozilla'}/`,
+            ''
+        )
+        fp.fingerprint.navigator.userAgentData = {
+            ...(fp.fingerprint.navigator.userAgentData || {}),
+            isMobile: true,
+            mobile: true,
+            platform: 'Android',
+            platformVersion: `${androidVersion}.0.0`,
+            architecture: '',
+            bitness: '',
+            model: 'Pixel 8',
+            brands: [
+                { brand: 'Microsoft Edge', version: edgeMajor },
+                { brand: 'Not=A?Brand', version: '99' },
+                { brand: 'Chromium', version: chromeMajor }
+            ],
+            fullVersionList: [
+                { brand: 'Microsoft Edge', version: edgeVersion },
+                { brand: 'Not=A?Brand', version: '99.0.0.0' },
+                { brand: 'Chromium', version: `${chromeMajor}.0.0.0` }
+            ]
+        }
+        fp.headers['user-agent'] = normalizedUa
+        fp.headers['sec-ch-ua'] = `"Microsoft Edge";v="${edgeMajor}", "Not=A?Brand";v="99", "Chromium";v="${chromeMajor}"`
+        fp.headers['sec-ch-ua-full-version-list'] =
+            `"Microsoft Edge";v="${edgeVersion}", "Not=A?Brand";v="99.0.0.0", "Chromium";v="${chromeMajor}.0.0.0"`
+        fp.headers['sec-ch-ua-mobile'] = '?1'
+        fp.headers['sec-ch-ua-platform'] = '"Android"'
+        fp.headers['sec-ch-ua-platform-version'] = `"${androidVersion}.0.0"`
+        fp.headers['sec-ch-ua-arch'] = '""'
+        fp.headers['sec-ch-ua-bitness'] = '""'
+        fp.headers['sec-ch-ua-model'] = '"Pixel 8"'
+    }
+
+    return fp
 }
 
 function loadStoredSession(dbPath, email, platform, fresh) {
@@ -308,7 +379,10 @@ async function runPlatform({ account, config, dbPath, platform, fresh }) {
     const locale = resolveLocale(account, stored.resolvedCountry)
     const savesFingerprint = isMobile ? account.saveFingerprint.mobile : account.saveFingerprint.desktop
     const canReuseFingerprint =
-        savesFingerprint && stored.fingerprint && fingerprintMatchesLocale(stored.fingerprint, locale)
+        savesFingerprint &&
+        stored.fingerprint &&
+        fingerprintMatchesLocale(stored.fingerprint, locale) &&
+        fingerprintMatchesPlatform(stored.fingerprint, isMobile)
     const fingerprint = canReuseFingerprint ? stored.fingerprint : createFingerprint(isMobile, locale)
     const screen = fingerprint.fingerprint.screen
     const proxy = buildProxyConfig(account)

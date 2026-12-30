@@ -590,6 +590,7 @@ export function applyLogToRunState(state, entry) {
         if (entry.title === 'SEARCH-BING') {
             if (
                 msgText.startsWith('本轮搜索未获得积分') ||
+                msgText.startsWith('本轮搜索因冷却或连续未得分提前中止') ||
                 msgText.startsWith('检测到人机验证') ||
                 msgText.includes('搜索上限但积分仍有缺口') ||
                 msgText.includes('搜索无 IG/未得分，中止') ||

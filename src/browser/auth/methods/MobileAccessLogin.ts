@@ -26,14 +26,14 @@ export class MobileAccessLogin {
     ) {}
 
     /**
-     * 获取移动应用 OAuth 访问令牌；当默认 HTTP 客户端超时或失败时自动回退至浏览器上下文通道，
-     * 并在遇到授权码过期（invalid_grant）或临时故障时重新解析授权码再试一次。
+     * 获取移动应用 OAuth 访问令牌；默认优先复用与授权码同源的浏览器上下文通道（同代理出口与 TLS 栈），
+     * 失败时自动回退至默认 HTTP 客户端，并在遇到授权码过期（invalid_grant）或临时故障时重新解析授权码重试。
      */
     async get(email: string): Promise<string> {
         try {
             const proxy = this.bot.currentAccount?.proxy
             const proxyOnlyBrowser = Boolean(proxy?.url?.trim() && !proxy.proxyHttp)
-            let preferBrowserChannel = proxyOnlyBrowser
+            let preferBrowserChannel = true
             const allowHttpFallback = !proxyOnlyBrowser
             let lastTokenResponse: TokenResponse | null = null
 
@@ -152,6 +152,14 @@ export class MobileAccessLogin {
             if (browserRes?.access_token || browserRes?.error === 'invalid_grant' || !allowHttpFallback) {
                 return { response: browserRes, httpChannelFailed: false }
             }
+
+            this.bot.logger.warn(
+                this.bot.isMobile,
+                'LOGIN-APP',
+                browserRes === null
+                    ? '浏览器上下文通道交换移动令牌超时或无响应，正切换至默认HTTP通道重试'
+                    : `浏览器上下文通道未返回可用令牌 (${browserRes.error ?? 'unknown_error'})，正切换至默认HTTP通道重试`
+            )
 
             const httpRes = await this.exchangeCodeViaHttp(body)
             return {
