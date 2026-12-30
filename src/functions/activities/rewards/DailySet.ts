@@ -3,7 +3,7 @@ import type { DashboardData } from '../../../interface/DashboardData'
 import { PromotionActivityRunner } from './PromotionActivityRunner'
 
 export class DailySet extends BaseActivity {
-    public async run(data: DashboardData): Promise<void> {
+    public async run(data: DashboardData): Promise<boolean> {
         const today = this.bot.utils.getFormattedDate()
         const pending =
             data.dashboard.dailySetPromotions[today]?.filter(
@@ -12,7 +12,7 @@ export class DailySet extends BaseActivity {
 
         if (!pending.length) {
             this.bot.logger.info(this.bot.isMobile, 'DAILY-SET', '所有"每日任务"项目已完成')
-            return
+            return false
         }
 
         this.bot.logger.info(
@@ -20,7 +20,8 @@ export class DailySet extends BaseActivity {
             'DAILY-SET',
             `开始解决"每日任务"项目 | remaining=${pending.length}`
         )
-        await new PromotionActivityRunner(this.bot).run(pending)
+        const executed = await new PromotionActivityRunner(this.bot).run(pending)
         this.bot.logger.info(this.bot.isMobile, 'DAILY-SET', '"每日任务"项目处理完毕')
+        return executed
     }
 }

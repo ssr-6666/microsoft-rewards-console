@@ -50,8 +50,8 @@
       "max": "60sec"
     },
     "readDelay": {
-      "min": "25sec",
-      "max": "55sec"
+      "min": "15sec",
+      "max": "30sec"
     },
     "chinaApi": {
       "appkey": ""

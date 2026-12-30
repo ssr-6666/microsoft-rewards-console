@@ -365,7 +365,7 @@ const defaultConfig: Config = {
         queryEngines: ['china', 'local'],
         searchResultVisitTime: '12sec',
         searchDelay: { min: '25sec', max: '60sec' },
-        readDelay: { min: '25sec', max: '55sec' },
+        readDelay: { min: '15sec', max: '30sec' },
         chinaApi: { appkey: '' }
     },
     experimental: {

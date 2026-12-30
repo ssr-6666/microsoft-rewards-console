@@ -26,6 +26,34 @@ const COOLDOWN_BACKOFF_RANGES_MS: ReadonlyArray<readonly [number, number]> = [
 
 const POINTS_MAX_SEARCHES = 100
 const POINTS_STAGNANT_LIMIT = 10
+const POST_SUBMIT_DELAY_CREDIT_RATIO = 0.65
+const MIN_REMAINING_DELAY_RATIO = 0.65
+const MIN_REMAINING_DELAY_FLOOR_MS = 10_000
+
+/**
+ * 温和搜索节拍计算：
+ * 将提交搜索后的等待、滚动与结果页浏览耗时按 65% 折抵到配置的 searchDelay 中，
+ * 同时保留下限保护，确保在默认 25~60s + 12s 浏览配置下，真实单次完整搜索间隔维持在 ~50s/次 左右。
+ */
+export function computeRemainingSearchDelayMs(
+    configuredDelayMs: number,
+    minDelayMs: number,
+    postSubmitElapsedMs: number
+): number {
+    const safeConfigured = Math.max(0, Number.isFinite(configuredDelayMs) ? configuredDelayMs : 0)
+    if (safeConfigured <= 0) return 0
+
+    const safeMin = Math.max(0, Number.isFinite(minDelayMs) ? minDelayMs : 0)
+    const safeElapsed = Math.max(0, Number.isFinite(postSubmitElapsedMs) ? postSubmitElapsedMs : 0)
+
+    const creditMs = Math.floor(safeElapsed * POST_SUBMIT_DELAY_CREDIT_RATIO)
+    const minRemainingMs = Math.min(
+        safeConfigured,
+        Math.max(Math.floor(safeMin * MIN_REMAINING_DELAY_RATIO), Math.min(MIN_REMAINING_DELAY_FLOOR_MS, safeConfigured))
+    )
+
+    return Math.max(minRemainingMs, safeConfigured - creditMs)
+}
 
 const RESULT_LINK = '#b_results .b_algo h2 a, #b_results .b_algo h2, #b_results li.b_algo a'
 const CHALLENGE_PATTERN =
@@ -599,27 +627,35 @@ export class Search extends BaseActivity {
 
                 await page.evaluate(() => window.scrollTo({ left: 0, top: 0, behavior: 'auto' }))
                 await page.keyboard.press('Home')
-                if (!(await this.waitInterruptible(1000, signal))) return 'enter'
+                if (!(await this.waitInterruptible(300, signal))) return 'enter'
 
                 const submitMethod = await submitBingSearchQuery(page, query, this.bot, isMobile, 'SEARCH-BING')
-                if (!(await this.waitInterruptible(3000, signal))) return submitMethod
+                const submittedAt = Date.now()
+                if (!(await this.waitInterruptible(1200, signal))) return submitMethod
 
                 if (this.bot.config.searchSettings.scrollRandomResults) {
-                    if (!(await this.waitInterruptible(2000, signal))) return submitMethod
+                    if (!(await this.waitInterruptible(600, signal))) return submitMethod
                     await this.randomScroll(page, isMobile)
                 }
                 if (this.bot.config.searchSettings.clickRandomResults) {
-                    if (!(await this.waitInterruptible(2000, signal))) return submitMethod
+                    if (!(await this.waitInterruptible(600, signal))) return submitMethod
                     await this.clickRandomLink(page, isMobile, signal)
                 }
 
-                await this.waitInterruptible(
-                    this.bot.utils.randomDelay(
-                        this.bot.config.searchSettings.searchDelay.min,
-                        this.bot.config.searchSettings.searchDelay.max
-                    ),
-                    signal
+                const configuredDelayMs = this.bot.utils.randomDelay(
+                    this.bot.config.searchSettings.searchDelay.min,
+                    this.bot.config.searchSettings.searchDelay.max
                 )
+                const rawMinDelay = this.bot.config.searchSettings.searchDelay.min
+                const minDelayMs =
+                    typeof rawMinDelay === 'number' ? rawMinDelay : this.bot.utils.stringToNumber(rawMinDelay)
+                const postSubmitElapsedMs = Math.max(0, Date.now() - submittedAt)
+                const remainingDelayMs = computeRemainingSearchDelayMs(
+                    configuredDelayMs,
+                    minDelayMs,
+                    postSubmitElapsedMs
+                )
+                await this.waitInterruptible(remainingDelayMs, signal)
 
                 return submitMethod
             } catch (error) {

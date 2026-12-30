@@ -118,6 +118,8 @@ export class MicrosoftRewardsBot {
     }
     public searchTopicsCache: { key: string; topics: Promise<string[]> } | null = null
     public searchIncompleteForCurrentAccount = false
+    public handledPunchCardParentIds = new Set<string>()
+    public handledPunchCardChildIds = new Set<string>()
 
     public accessToken = ''
     public cookies: { mobile: Cookie[]; desktop: Cookie[] }
@@ -805,7 +807,7 @@ export class MicrosoftRewardsBot {
     }
 
     private async gapBetweenWorkers(): Promise<void> {
-        const delayMs = this.utils.randomDelay(60000, 240000)
+        const delayMs = this.utils.randomDelay(20000, 50000)
         this.logger.debug(this.isMobile, 'FLOW', `大任务间隔等待 | ${Math.round(delayMs / 1000)}秒`)
         await this.utils.wait(delayMs)
     }
@@ -883,6 +885,8 @@ export class MicrosoftRewardsBot {
         this.reactSnapshots = { mobile: null, desktop: null }
         this.searchTopicsCache = null
         this.searchIncompleteForCurrentAccount = false
+        this.handledPunchCardParentIds.clear()
+        this.handledPunchCardChildIds.clear()
         this.contextRefreshInFlight = { mobile: null, desktop: null }
         this.browser.func.resetAccountState()
 
@@ -1129,12 +1133,14 @@ export class MicrosoftRewardsBot {
                         await this.activities.doEnsureStreakProtection()
                     }
                     if (this.config.workers.doPunchCards) {
-                        await this.activities.doPunchCardsMobile(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doPunchCardsMobile(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (this.config.workers.doActivateSearchPerk) {
-                        await this.activities.doActivateSearchPerk(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doActivateSearchPerk(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
 
                     const plan = await this.searchManager.getSearchPoints()
@@ -1160,24 +1166,29 @@ export class MicrosoftRewardsBot {
                     }
 
                     if (this.config.workers.doDailySet) {
-                        await this.activities.doDailySet(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doDailySet(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (this.config.workers.doMorePromotions) {
-                        await this.activities.doMorePromotions(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doMorePromotions(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (appAvailable && this.config.workers.doDailyCheckIn) {
-                        await this.activities.doDailyCheckIn()
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doDailyCheckIn()) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (appAvailable && this.config.workers.doAppPromotions && appData) {
-                        await this.activities.doAppPromotions(appData)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doAppPromotions(appData)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (appAvailable && this.config.workers.doReadToEarn) {
-                        await this.activities.doReadToEarn()
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doReadToEarn()) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
 
                     if (doMobileSearch) mobilePoints = await this.searchManager.searchMobile(account)
@@ -1188,18 +1199,21 @@ export class MicrosoftRewardsBot {
                         await this.activities.doEnsureStreakProtection()
                     }
                     if (this.config.workers.doDailySet) {
-                        await this.activities.doDailySet(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doDailySet(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (this.config.workers.doActivateSearchPerk) {
-                        await this.activities.doActivateSearchPerk(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doActivateSearchPerk(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
                     if (this.config.workers.doMorePromotions) {
-                        await this.activities.doMorePromotions(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doMorePromotions(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
-                    const deferredAppTasks: Array<{ name: string; run: () => Promise<void> }> = []
+                    const deferredAppTasks: Array<{ name: string; run: () => Promise<boolean> }> = []
                     const canDeferAppTasks =
                         !parallel &&
                         !apiSearch &&
@@ -1207,16 +1221,17 @@ export class MicrosoftRewardsBot {
                         this.config.workers.doDesktopSearch &&
                         browserEarnable.desktopSearchPoints > 0
 
-                    const runDeferredAppTask = async (task: { name: string; run: () => Promise<void> }) => {
-                        await executionContext.run({ isMobile: true, account }, async () => {
+                    const runDeferredAppTask = async (task: { name: string; run: () => Promise<boolean> }): Promise<boolean> => {
+                        return await executionContext.run({ isMobile: true, account }, async () => {
                             try {
-                                await task.run()
+                                return await task.run()
                             } catch (error) {
                                 this.logger.warn(
                                     true,
                                     'FLOW',
                                     `延迟 App 任务「${task.name}」执行失败: ${error instanceof Error ? error.message : String(error)}`
                                 )
+                                return false
                             }
                         })
                     }
@@ -1252,7 +1267,10 @@ export class MicrosoftRewardsBot {
                                 break
                             }
                             const nextTask = deferredAppTasks.shift()!
-                            await runDeferredAppTask(nextTask)
+                            const ran = await runDeferredAppTask(nextTask)
+                            if (!ran) {
+                                continue
+                            }
                             executed++
 
                             if (deferredAppTasks.length > 0) {
@@ -1278,21 +1296,25 @@ export class MicrosoftRewardsBot {
                         )
                     } else {
                         if (appAvailable && this.config.workers.doDailyCheckIn) {
-                            await this.activities.doDailyCheckIn()
-                            await this.gapBetweenWorkers()
+                            if (await this.activities.doDailyCheckIn()) {
+                                await this.gapBetweenWorkers()
+                            }
                         }
                         if (appAvailable && this.config.workers.doAppPromotions && appData) {
-                            await this.activities.doAppPromotions(appData)
-                            await this.gapBetweenWorkers()
+                            if (await this.activities.doAppPromotions(appData)) {
+                                await this.gapBetweenWorkers()
+                            }
                         }
                         if (appAvailable && this.config.workers.doReadToEarn) {
-                            await this.activities.doReadToEarn()
-                            await this.gapBetweenWorkers()
+                            if (await this.activities.doReadToEarn()) {
+                                await this.gapBetweenWorkers()
+                            }
                         }
                     }
                     if (this.config.workers.doPunchCards) {
-                        await this.activities.doPunchCardsMobile(data)
-                        await this.gapBetweenWorkers()
+                        if (await this.activities.doPunchCardsMobile(data)) {
+                            await this.gapBetweenWorkers()
+                        }
                     }
 
                     try {
